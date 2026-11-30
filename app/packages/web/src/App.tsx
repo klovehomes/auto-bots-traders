@@ -168,16 +168,21 @@ export function describeControl(
 /**
  * Dashboard → API addressing.
  *
- * Local default: the API sits on the same host as the page, port 8080,
- * over the page's own protocol (http/ws on a laptop; https/wss if the
- * page is ever served over TLS).
+ * v39: with no configured API base, the dashboard uses a RELATIVE
+ * base ("") — fetches and the WebSocket go to the same origin, and
+ * vite preview proxies them to the API (see vite.config.ts). The
+ * previous fallback built an absolute `${protocol}//${host}:8080`
+ * URL, which on an HTTPS page is a TLS handshake against a
+ * plain-HTTP server and dies ("Could not load bots: Failed to
+ * fetch", totals $0.00, kill switch "state unavailable").
  *
  * Production (VPS): set API_URL in app/.env. Docker Compose passes it
  * into the web image build as Vite's VITE_API_URL, so the value is
  * baked into the static bundle at build time — changing API_URL means
  * rebuilding the web image, not just restarting it. UI_URL in the same
  * .env is the matching public dashboard origin; the API reads it as
- * its CORS allowlist (see packages/api).
+ * its CORS allowlist (see packages/api). When VITE_API_URL IS set,
+ * it wins exactly as before.
  */
 function trimTrailingSlash(value: string): string {
   return value.replace(/\/+$/, "");
@@ -186,9 +191,7 @@ function trimTrailingSlash(value: string): string {
 const configuredApiBase = trimTrailingSlash(
   (import.meta.env.VITE_API_URL ?? "").trim(),
 );
-const pageProtocol = window.location.protocol === "https:" ? "https:" : "http:";
-const API_BASE =
-  configuredApiBase || `${pageProtocol}//${window.location.hostname}:8080`;
+const API_BASE = configuredApiBase;
 
 function eventsUrlFor(apiBase: string): string {
   const url = new URL(apiBase, window.location.href);
