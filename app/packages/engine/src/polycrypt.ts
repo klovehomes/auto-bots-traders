@@ -53,11 +53,12 @@ import {
  *   (executable bid back within 1 point of the anchor), the market
  *   entering its final hour, or settlement (realized at the result).
  *
- *   CARRY trigger (Keith, 2026-11-22): a second, independent way into
+ *   CARRY trigger (Keith, 2026-11-22; volume floor lowered 1,000 → 500
+ *   on 2026-12-05, PM14): a second, independent way into
  *   a Kalshi demo position — buy YES when the executable YES offer
  *   itself sits in the 82–89¢ near-certainty band, the market closes
  *   within 7 days (the sleeve's 24h minimum still applies), the book
- *   is tight (spread ≤ 3 points) and volume is high (≥ 1,000
+ *   is tight (spread ≤ 3 points) and volume is high (≥ 500
  *   contracts). There is no model edge at those prices — the offer IS
  *   the crowd's probability — so carry entries size at the flat
  *   per-position cap (3% of the book) instead of quarter-Kelly; the
@@ -93,12 +94,12 @@ const PREDICTION_MAX_MARKET_PCT = 5;
 const PREDICTION_MAX_POSITIONS = 10;
 const PREDICTION_MIN_VOLUME = 100;
 const PREDICTION_MAX_SPREAD = 0.15;
-const PREDICTION_MARKETS_FETCH = 200;
+const PREDICTION_MARKETS_FETCH = 1000; // PM14: widened from 200 — mispricing lives in the long tail, and the Kalshi client caps at 1,000
 const CARRY_PRICE_MIN = 0.82; // Keith's near-certainty band (2026-11-22)
 const CARRY_PRICE_MAX = 0.89;
 const CARRY_MAX_DAYS_TO_CLOSE = 7;
 const CARRY_MAX_SPREAD = 0.03; // tight book only — far under the mispricing sleeve's 15pt thin-market skip
-const CARRY_MIN_VOLUME = 1000; // "high volume" — 10× the mispricing sleeve's floor
+const CARRY_MIN_VOLUME = 500; // PM14: lowered from 1,000 (Keith, 2026-12-05) — the 1,000 floor was the binding constraint on a trigger that had fired nothing in weeks
 const KELLY_FRACTION = 0.25; // quarter-Kelly…
 const KELLY_CALIBRATION_HAIRCUT = 0.5; // …halved until calibration is proven
 const COMBINED_DAILY_LOSS_PCT = 2.5;
@@ -282,7 +283,7 @@ export function kalshiOrderSize(
  * (2026-11-22): buy YES when the executable YES offer itself sits in
  * the 82–89¢ near-certainty band, the market closes within 7 days
  * (and at least 24h out — the sleeve's existing entry floor), the
- * book is tight (spread ≤ 3 points) and volume is high (≥ 1,000
+ * book is tight (spread ≤ 3 points) and volume is high (≥ 500
  * contracts). Highest volume first — there is no edge to rank by.
  */
 export function scanKalshiCarry(
@@ -953,6 +954,12 @@ export function startPolyCryptTrader(
     }
     const candidates = scanKalshiEdges(markets, now());
     let entered = 0;
+    // PM14: per-scan summary — veto buckets, counted in both loops below
+    // so the Decisions tab shows why a scan produced no entries instead
+    // of silence.
+    let vetoDailyCap = 0;
+    let vetoMaxPositions = 0;
+    let vetoSizing = 0;
     for (const cand of candidates) {
       const { market, side, price, anchor, edge } = cand;
       if (state.kalshi[market.ticker]) continue;
@@ -962,17 +969,24 @@ export function startPolyCryptTrader(
         state.pendingKalshi.filter((p) => p.kind === "entry").length;
       const count = kalshiOrderSize(edge, price, sleeveEquity("kalshi"), bookEquity());
       let verdict: string | null = null;
+      let vetoKind: "daily-cap" | "max-positions" | "sizing" | null = null;
       if (dailyCapHit()) {
         verdict = `combined daily loss cap hit — realized ${money(realizedToday())} today vs cap ${money(-((COMBINED_DAILY_LOSS_PCT / 100) * state.startCapital))} (both sleeves, one cap)`;
+        vetoKind = "daily-cap";
       } else if (openCount >= PREDICTION_MAX_POSITIONS) {
         verdict = `max prediction positions reached (${openCount}/${PREDICTION_MAX_POSITIONS})`;
+        vetoKind = "max-positions";
       } else if (count < 1) {
         verdict = `quarter-Kelly (halved) sizing rounds below one contract at ${pct(price)} (edge ${Math.round(edge * 100)}pts, sleeve ${money(sleeveEquity("kalshi"))})`;
+        vetoKind = "sizing";
       }
       const signalText =
         `"${market.title}" — last traded ${pct(anchor)}, ${side.toUpperCase()} offered @ ${pct(price)}: a ${Math.round(edge * 100)}pt edge vs the anchor ` +
         `(her threshold ${EDGE_MIN_POINTS}pts); volume ${Math.round(market.volume).toLocaleString("en-US")}, closes ${market.closeTime}`;
       if (verdict !== null) {
+        if (vetoKind === "daily-cap") vetoDailyCap += 1;
+        else if (vetoKind === "max-positions") vetoMaxPositions += 1;
+        else if (vetoKind === "sizing") vetoSizing += 1;
         emit({
           type: "signal",
           symbol: market.ticker,
@@ -1036,12 +1050,16 @@ export function startPolyCryptTrader(
         state.pendingKalshi.filter((p) => p.kind === "entry").length;
       const count = kalshiCarryOrderSize(price, bookEquity());
       let verdict: string | null = null;
+      let vetoKind: "daily-cap" | "max-positions" | "sizing" | null = null;
       if (dailyCapHit()) {
         verdict = `combined daily loss cap hit — realized ${money(realizedToday())} today vs cap ${money(-((COMBINED_DAILY_LOSS_PCT / 100) * state.startCapital))} (both sleeves, one cap)`;
+        vetoKind = "daily-cap";
       } else if (openCount >= PREDICTION_MAX_POSITIONS) {
         verdict = `max prediction positions reached (${openCount}/${PREDICTION_MAX_POSITIONS})`;
+        vetoKind = "max-positions";
       } else if (count < 1) {
         verdict = `flat ${PREDICTION_MAX_POSITION_PCT}%-of-book cap sizing rounds below one contract at ${pct(price)} (book ${money(bookEquity())})`;
+        vetoKind = "sizing";
       }
       const daysToClose =
         (Date.parse(market.closeTime) - now().getTime()) / 86_400_000;
@@ -1050,6 +1068,9 @@ export function startPolyCryptTrader(
         `tight book (spread ${Math.round((market.yesAsk - market.yesBid) * 100)}pts ≤ ${Math.round(CARRY_MAX_SPREAD * 100)}pt cap), ` +
         `volume ${Math.round(market.volume).toLocaleString("en-US")} (floor ${CARRY_MIN_VOLUME.toLocaleString("en-US")}), closes in ${daysToClose.toFixed(1)}d (window 24h–${CARRY_MAX_DAYS_TO_CLOSE}d)`;
       if (verdict !== null) {
+        if (vetoKind === "daily-cap") vetoDailyCap += 1;
+        else if (vetoKind === "max-positions") vetoMaxPositions += 1;
+        else if (vetoKind === "sizing") vetoSizing += 1;
         emit({
           type: "signal",
           symbol: market.ticker,
@@ -1097,6 +1118,22 @@ export function startPolyCryptTrader(
       carryEntered += 1;
       save();
     }
+    // PM14: one summary record per scan, so a quiet scan is visible in
+    // the Decisions tab instead of silence — markets fetched, candidates
+    // found, entries made, vetoes by reason. (The fetch-failure path
+    // above returns early with its own record, so no summary lands
+    // when the fetch itself failed.)
+    emit({
+      type: "signal",
+      symbol: null,
+      side: null,
+      qty: null,
+      price: null,
+      pnl: null,
+      reason:
+        `PAPER (Kalshi demo) · SCAN summary — fetched ${markets.length} markets; edge candidates ${candidates.length}, carry candidates ${carryCandidates.length}; ` +
+        `entries: ${entered} mispricing + ${carryEntered} carry; vetoes: daily-cap ${vetoDailyCap}, max-positions ${vetoMaxPositions}, sizing ${vetoSizing}`,
+    });
     console.log(
       `[polycrypt] ${bot.name}: Kalshi scan complete (PAPER) — ${markets.length} markets fetched, ${candidates.length} edge candidates, ${entered} entries submitted; ${carryCandidates.length} carry candidates, ${carryEntered} carry entries submitted; prediction positions ${Object.keys(state.kalshi).length}/${PREDICTION_MAX_POSITIONS}; kalshi sleeve ${money(sleeveEquity("kalshi"))}`,
     );

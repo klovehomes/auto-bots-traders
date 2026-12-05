@@ -11,7 +11,7 @@ timeframe: 1Hour
 schedule: 24/7 — Polymarket sleeve scans every 30 minutes, crypto sleeve evaluates hourly
 rules:
   capital_split: 50% Polymarket sleeve / 50% crypto sleeve, rebalanced monthly; each sleeve keeps its own sub-ledger
-  polymarket_sleeve: trade only when the market price differs from the model probability by 3+ points; quarter-Kelly sizing, halved until calibration is proven; skip markets resolving within 24h or with ambiguous rules; carry trigger (on the Kalshi demo venue) — buy YES at 82–89¢ when the book is tight (spread ≤ 3 points), volume is high (1,000+ contracts) and the market closes within 7 days, sized at the flat 3% per-position cap, held to settlement
+  polymarket_sleeve: trade only when the market price differs from the model probability by 3+ points; quarter-Kelly sizing, halved until calibration is proven; skip markets resolving within 24h or with ambiguous rules; carry trigger (on the Kalshi demo venue) — buy YES at 82–89¢ when the book is tight (spread ≤ 3 points), volume is high (500+ contracts) and the market closes within 7 days, sized at the flat 3% per-position cap, held to settlement
   crypto_sleeve: 20-period Donchian breakout on hourly bars, confirmed by volume and ATR expansion; 2x ATR trailing stop; long or flat, never short
 risk:
   max_position_pct: 3 (per Polymarket position) / 15 (per crypto position)
