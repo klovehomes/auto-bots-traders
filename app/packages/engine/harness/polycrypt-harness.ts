@@ -26,6 +26,10 @@
  *      sizing; and at runner level — a carry entry marked
  *      entryKind=carry, no edge-closed exit on a carry position, and
  *      a market already held is never re-entered
+ *   9. PM14 (Keith, 2026-12-05): Kalshi fetch widened to 1,000
+ *      markets, carry volume floor lowered to 500 (499 rejected, 500
+ *      accepted), and one SCAN summary decision record per scan
+ *      (fetched / candidates / entries / vetoes by reason)
  *
  * Run: npx tsx harness/polycrypt-harness.ts   (from packages/engine)
  * Exit code 0 = all checks passed.
@@ -163,12 +167,13 @@ class FakeAlpaca implements AlpacaClientLike {
 
 class FakeKalshi implements KalshiClientLike {
   markets: KalshiMarket[] = [];
+  lastGetMarketsLimit: number | null = null;
   createdOrders: { ticker: string; side: string; action: string; count: number; price: number }[] = [];
   private orders = new Map<string, KalshiOrder>();
   private seq = 0;
 
   async getBalance() { return { balanceCents: 500000, portfolioValueCents: 500000 }; }
-  async getMarkets() { return this.markets.map((m) => ({ ...m })); }
+  async getMarkets(limit: number) { this.lastGetMarketsLimit = limit; return this.markets.map((m) => ({ ...m })); }
   async getMarket(ticker: string) {
     const m = this.markets.find((x) => x.ticker === ticker);
     return m ? { ...m } : null;
@@ -389,9 +394,10 @@ function readState(path: string): Record<string, any> {
   check("carry: 92¢ is above the band — no trigger", scanKalshiCarry([carryMarket({ yesBid: 0.91, yesAsk: 0.92, lastPrice: 0.92 })], NOW).length === 0);
   // (c) closes in 10 days → outside the 7-day window
   check("carry: closing in 10d does not trigger", scanKalshiCarry([carryMarket({ closeTime: new Date(NOW.getTime() + 240 * 3_600_000).toISOString() })], NOW).length === 0);
-  // (d) wide spread / low volume
+  // (d) wide spread / low volume — PM14 floor is 500, not 1,000
   check("carry: 5pt spread does not trigger", scanKalshiCarry([carryMarket({ yesBid: 0.8 })], NOW).length === 0);
-  check("carry: volume 500 (below the 1,000 floor) does not trigger", scanKalshiCarry([carryMarket({ volume: 500 })], NOW).length === 0);
+  check("carry: volume 499 (below the 500 floor) does not trigger", scanKalshiCarry([carryMarket({ volume: 499 })], NOW).length === 0);
+  check("carry: volume 500 (at the 500 floor) triggers", scanKalshiCarry([carryMarket({ volume: 500 })], NOW).length === 1);
   // (e) mispricing boundary at the new 3pt threshold
   const edge35 = edgeMarket({ ticker: "KXE35", lastPrice: 0.6, yesBid: 0.555, yesAsk: 0.565, noBid: 0.435, noAsk: 0.445 });
   const edge25 = edgeMarket({ ticker: "KXE25", lastPrice: 0.6, yesBid: 0.565, yesAsk: 0.575, noBid: 0.425, noAsk: 0.435 });
@@ -462,6 +468,47 @@ function readState(path: string): Record<string, any> {
   });
   await sleep(400);
   check("carry: held market is not re-entered (no duplicate)", kalshiHeld.createdOrders.length === 0, `got ${kalshiHeld.createdOrders.length} orders`);
+}
+
+// ------------------------------------------- 11: PM14 — fetch 1,000 + scan summary
+{
+  // (a) an empty scan still lands exactly one summary record, and the
+  // fetch asks for the widened 1,000-market limit.
+  const kalshiEmpty = new FakeKalshi();
+  kalshiEmpty.markets = [];
+  const eventsEmpty: FleetEvent[] = [];
+  startPolyCryptTrader(polyBot, { alpaca: new FakeAlpaca(), kalshi: kalshiEmpty }, async (e) => { eventsEmpty.push(e); }, new FakeControl(), {
+    now: () => NOW, statePath: join(dir, "summary-empty.json"), tickMs: 15,
+  });
+  await until("empty-scan summary", () => eventsEmpty.some((e) => e.reason.includes("SCAN summary")));
+  const summariesEmpty = eventsEmpty.filter((e) => e.reason.includes("SCAN summary"));
+  check("summary: exactly one SCAN summary per scan (empty book)", summariesEmpty.length === 1, `got ${summariesEmpty.length}`);
+  const sEmpty = summariesEmpty[0]!;
+  check("summary: empty scan counts read 0/0/0", sEmpty.reason.includes("fetched 0 markets") && sEmpty.reason.includes("edge candidates 0") && sEmpty.reason.includes("carry candidates 0") && sEmpty.reason.includes("entries: 0 mispricing + 0 carry") && sEmpty.reason.includes("vetoes: daily-cap 0, max-positions 0, sizing 0"), sEmpty.reason);
+  check("fetch: getMarkets asked for 1,000 markets", kalshiEmpty.lastGetMarketsLimit === 1000, `got ${kalshiEmpty.lastGetMarketsLimit}`);
+
+  // (b) a carry market at the new 500 floor triggers an entry, and the
+  // summary counts it — one entry, one summary, counts matching.
+  const carry500: KalshiMarket = {
+    ticker: "KXC500",
+    title: "Carry at the floor",
+    yesBid: 0.84, yesAsk: 0.85, noBid: 0.15, noAsk: 0.16,
+    lastPrice: 0.85, volume: 500,
+    closeTime: new Date(NOW.getTime() + 72 * 3_600_000).toISOString(),
+    status: "active", result: null,
+  };
+  const kalshi500 = new FakeKalshi();
+  kalshi500.markets = [carry500];
+  const events500: FleetEvent[] = [];
+  startPolyCryptTrader(polyBot, { alpaca: new FakeAlpaca(), kalshi: kalshi500 }, async (e) => { events500.push(e); }, new FakeControl(), {
+    now: () => NOW, statePath: join(dir, "summary-500.json"), tickMs: 15,
+  });
+  await until("carry-500 entry order", () => kalshi500.createdOrders.some((o) => o.ticker === "KXC500" && o.action === "buy"));
+  await until("carry-500 summary", () => events500.some((e) => e.reason.includes("SCAN summary")));
+  const summaries500 = events500.filter((e) => e.reason.includes("SCAN summary"));
+  check("summary: exactly one SCAN summary per scan (carry entry)", summaries500.length === 1, `got ${summaries500.length}`);
+  const s500 = summaries500[0]!;
+  check("summary: carry-500 counts match (1 fetched, 1 carry, 1 entry)", s500.reason.includes("fetched 1 markets") && s500.reason.includes("edge candidates 0") && s500.reason.includes("carry candidates 1") && s500.reason.includes("entries: 0 mispricing + 1 carry"), s500.reason);
 }
 
 await sleep(50);
