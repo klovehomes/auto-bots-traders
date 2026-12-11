@@ -74,6 +74,10 @@ services:
       # orders, realized PnL) persists on the shared data volume so a
       # restart reconciles instead of forgetting open positions.
       PAPER_STATE_PATH: /data/paper-trendia-state.json
+      # v41 (Trendia anti-stall): the daily $200B four-category scan
+      # JSONs land on the shared data volume (written by the `scan`
+      # service below); the engine reads the latest run from here.
+      TRENDIA_SCAN_DIR: /data/scan-mcap200
       # Phase 3 (Vega): SHADOW mode is the delivered default — his full
       # options pipeline runs and logs decision/order-intent events but
       # places NO broker orders. Set VEGA_SHADOW=false in .env to flip
@@ -131,6 +135,23 @@ services:
       - "4173:4173"
     depends_on:
       - api
+    restart: unless-stopped
+
+  # v41 (Trendia anti-stall): runs the $200B four-category scan once
+  # a day after the close (17:05 ET) into the shared fleet-data
+  # volume, where the engine reads it via TRENDIA_SCAN_DIR. No API
+  # keys — yfinance is public market data. See
+  # tools/four-category-scan/README.md. Without this service the
+  # stall-buy can never fire: the engine logs a decision and makes
+  # no trade when no scan file is present.
+  scan:
+    build:
+      context: ./tools/four-category-scan
+      dockerfile: Dockerfile
+    environment:
+      SCAN_OUT_DIR: /data/scan-mcap200
+    volumes:
+      - fleet-data:/data
     restart: unless-stopped
 
 volumes:

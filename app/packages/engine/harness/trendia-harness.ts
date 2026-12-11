@@ -22,10 +22,33 @@
  *   4. the bot config carries NO stop_loss_pct at all — the runner
  *      must not need it (the field was removed from trendia.md).
  *
+ * v41 harness (Keith, 2026-12-10) — the anti-stall rule: if she has
+ * not executed a trade in 5 trading days she buys the top 2 movers
+ * of the latest $200B four-category scan, each up to 20% of book,
+ * overriding the SPY-regime gate. Cases:
+ *
+ *   R1–R6. the scan reader, direct: latest file wins, Day % order,
+ *      a $10B file is rejected, malformed JSON and a missing dir
+ *      are errors, and the trading-day counter counts sessions
+ *      since the last trade (null = never traded = stalled).
+ *   T4. stalled 10 sessions, SPY regime OFF, scan as-of the latest
+ *      bar — stall-buy fires for the top 2 (GE 5 shares, PLTR 10),
+ *      and the decision names the scan run and the SPY override.
+ *   T5. last trade 2 sessions ago — NOT stalled: no stall-buy even
+ *      with a scan on disk.
+ *   T6. stalled but no scan file — no orders, and a decision
+ *      records the missing scan.
+ *   T7. top mover already held — skipped, and the next movers down
+ *      the list take the slots (PLTR + RTX); the held position is
+ *      untouched.
+ *   T8. stalled but the daily loss cap is hit — the stall-buy is
+ *      Risk-Gate REJECTED as a decision with no trade (the SPY
+ *      override does not waive the loss cap).
+ *
  * Run: npx tsx harness/trendia-harness.ts   (from packages/engine)
  * Exit code 0 = all checks passed.
  */
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BotConfig, FleetEvent } from "@fleet/shared";
@@ -37,6 +60,7 @@ import type {
 import type { PaperControl } from "../src/paper.js";
 import type { PendingLiquidation } from "../src/control.js";
 import type { DailyBar } from "../src/indicators.js";
+import { readLatestScan, sessionsSinceTrade } from "../src/scan.js";
 
 process.env.PAPER_TICK_MS = "20";
 const { startPaperTrader } = await import("../src/paper.js");
@@ -216,6 +240,9 @@ function boot(opts: {
   const dir = mkdtempSync(join(tmpdir(), "trendia-harness-"));
   const statePath = join(dir, "paper-trendia-state.json");
   // Legacy (pre-v35) state shape: the entry carries a `peak` field.
+  // v41: seed a recent lastTradeDate so the anti-stall rule stays
+  // out of these exit tests (a null lastTradeDate would count as
+  // stalled and add scan-missing decisions to these scenarios).
   writeFileSync(statePath, JSON.stringify({
     startCapital: 10000,
     realizedTotal: 0,
@@ -230,6 +257,7 @@ function boot(opts: {
     pendingExits: [],
     lastEvalDate: null,
     decisionCounter: 1,
+    lastTradeDate: "2026-11-17",
   }));
   const broker = new FakeBroker();
   broker.positions.push({
@@ -248,6 +276,114 @@ function boot(opts: {
 
 const entriesOf = (path: string): Record<string, unknown> =>
   (JSON.parse(readFileSync(path, "utf8")) as { entries: Record<string, unknown> }).entries;
+
+// ------------------------------------------------------- anti-stall (v41)
+
+function etToday(): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/New_York",
+  }).format(new Date());
+}
+
+/** Write a $200B scan JSON into `dir`, as the scan service would. */
+function writeScan(
+  dir: string,
+  stocks: { ticker: string; day_pct: number }[],
+  asOf = "2026-11-18",
+  minMarketCapB = 200.0,
+): void {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, `four_category_scan_${asOf}.json`),
+    JSON.stringify({
+      scan: "Four-Category Scan — BEARISH-TO-BULLISH MOVERS",
+      as_of: asOf,
+      generated_at: "2026-11-18T17:05:00",
+      universe_size: 365,
+      min_market_cap_b: minMarketCapB,
+      universe_above_mincap: 47,
+      qualified_count: stocks.length,
+      skipped: [],
+      stocks: stocks.map((s) => ({
+        ...s, name: s.ticker, days: 5,
+        triggers: ["A:MACD+"], market_cap_b: 300,
+      })),
+    }),
+  );
+}
+
+interface StallHeld {
+  symbol: string;
+  qty: number;
+  entryPrice: number;
+  close: number;
+}
+
+/**
+ * Boot the real runner for an anti-stall scenario. Bars end Wed
+ * 2026-11-18; SPY is flat at 100, so its 50DMA == 200DMA == close
+ * and the SPY regime is OFF — a stall-buy firing here proves the
+ * override. AAPL/SPY are flat too, so the normal loop never signals.
+ */
+function bootStall(opts: {
+  lastTradeDate: string | null;
+  /** null = empty scan dir (no scan file at all). */
+  scanStocks: { ticker: string; day_pct: number }[] | null;
+  scanAsOf?: string;
+  held?: StallHeld[];
+  /** Realized PnL booked today (ET) — a negative value trips the cap. */
+  realizedToday?: number;
+}): Scenario & { scanDir: string } {
+  const dir = mkdtempSync(join(tmpdir(), "trendia-stall-"));
+  const statePath = join(dir, "paper-trendia-state.json");
+  const scanDir = join(dir, "scan");
+  if (opts.scanStocks !== null) {
+    writeScan(scanDir, opts.scanStocks, opts.scanAsOf ?? "2026-11-18");
+  } else {
+    mkdirSync(scanDir, { recursive: true });
+  }
+  const entries: Record<string, unknown> = {};
+  for (const h of opts.held ?? []) {
+    entries[h.symbol] = {
+      qty: h.qty, entryPrice: h.entryPrice,
+      decisionId: `seed-${h.symbol.toLowerCase()}`,
+    };
+  }
+  const realizedByDay: Record<string, number> = {};
+  if (opts.realizedToday !== undefined) {
+    realizedByDay[etToday()] = opts.realizedToday;
+  }
+  writeFileSync(statePath, JSON.stringify({
+    startCapital: 10000,
+    realizedTotal: 0,
+    realizedByDay,
+    entries,
+    pendingEntries: [],
+    pendingExits: [],
+    lastEvalDate: null,
+    decisionCounter: 0,
+    lastTradeDate: opts.lastTradeDate,
+  }));
+  const broker = new FakeBroker();
+  for (const h of opts.held ?? []) {
+    broker.positions.push({
+      symbol: h.symbol, qty: h.qty, avgEntryPrice: h.entryPrice,
+      currentPrice: h.close, marketValue: h.close * h.qty,
+    });
+  }
+  broker.dailyBars.set("AAPL", barsEnding(100, 100));
+  broker.dailyBars.set("SPY", barsEnding(100, 100));
+  broker.dailyBars.set("GE", barsEnding(350, 350));
+  broker.dailyBars.set("PLTR", barsEnding(190, 190));
+  broker.dailyBars.set("RTX", barsEnding(200, 200));
+  const events: FleetEvent[] = [];
+  process.env.PAPER_STATE_PATH = statePath;
+  process.env.TRENDIA_SCAN_DIR = scanDir;
+  startPaperTrader(trendiaBot, broker, async (e) => {
+    events.push(e);
+  }, new FakeControl());
+  return { broker, events, statePath, scanDir };
+}
 
 // ---------------------------------------------------------------- tests
 
@@ -308,6 +444,152 @@ async function main(): Promise<void> {
       signal?.reason);
     check("position removed from state after the fill",
       entriesOf(s.statePath).AAPL === undefined);
+  }
+
+  console.log("— R1–R6: scan reader + trading-day counter (direct) —");
+  {
+    const dir = mkdtempSync(join(tmpdir(), "trendia-scan-"));
+    writeScan(dir, [
+      { ticker: "PLTR", day_pct: 2.16 },
+      { ticker: "GE", day_pct: 3.41 },
+    ], "2026-11-17");
+    writeScan(dir, [
+      { ticker: "PLTR", day_pct: 2.16 },
+      { ticker: "GE", day_pct: 3.41 },
+    ], "2026-11-18");
+    const r = readLatestScan(dir);
+    check("R1: reader picks the latest scan file by date",
+      "scan" in r && r.scan.asOf === "2026-11-18",
+      "scan" in r ? r.scan.asOf : JSON.stringify(r));
+    check("R2: reader sorts stocks by Day % descending (GE first)",
+      "scan" in r && r.scan.stocks[0]?.ticker === "GE" && r.scan.stocks[1]?.ticker === "PLTR",
+      "scan" in r ? JSON.stringify(r.scan.stocks.map((s) => s.ticker)) : "?");
+    const dir10 = mkdtempSync(join(tmpdir(), "trendia-scan10-"));
+    writeScan(dir10, [{ ticker: "GE", day_pct: 3.41 }], "2026-11-18", 10.0);
+    const r10 = readLatestScan(dir10);
+    check("R3: a $10B scan file is rejected (rule buys $200B only)",
+      "error" in r10 && r10.error.includes("$200B"),
+      JSON.stringify(r10));
+    const dirBad = mkdtempSync(join(tmpdir(), "trendia-scanbad-"));
+    mkdirSync(dirBad, { recursive: true });
+    writeFileSync(join(dirBad, "four_category_scan_2026-11-18.json"), "{not json");
+    const rBad = readLatestScan(dirBad);
+    check("R4: malformed JSON is an error, not a crash",
+      "error" in rBad && rBad.error.includes("not valid JSON"),
+      JSON.stringify(rBad));
+    const rMissing = readLatestScan(join(tmpdir(), "trendia-scan-nope-404"));
+    check("R5: a missing scan directory is an error",
+      "error" in rMissing && rMissing.error.includes("does not exist"),
+      JSON.stringify(rMissing));
+    check("R6: sessions since a trade count completed bar dates (2) and null counts as stalled",
+      sessionsSinceTrade("2026-11-16", ["2026-11-16", "2026-11-17", "2026-11-18"]) === 2 &&
+      sessionsSinceTrade(null, ["2026-11-16", "2026-11-17", "2026-11-18"]) === Number.POSITIVE_INFINITY);
+  }
+
+  console.log("— T4: stalled 10 sessions, SPY regime OFF — stall-buy fires for top 2 —");
+  {
+    const s = bootStall({
+      lastTradeDate: "2026-11-04",
+      scanStocks: [
+        { ticker: "GE", day_pct: 3.41 },
+        { ticker: "PLTR", day_pct: 2.16 },
+        { ticker: "RTX", day_pct: 1.0 },
+      ],
+    });
+    await sleep(900);
+    const buys = s.broker.createdOrders.filter((o) => o.side === "buy");
+    check("buy orders created for exactly GE and PLTR (top 2 by Day %)",
+      buys.length === 2 &&
+      buys.some((o) => o.symbol === "GE") &&
+      buys.some((o) => o.symbol === "PLTR") &&
+      !buys.some((o) => o.symbol === "RTX"),
+      JSON.stringify(buys));
+    const ge = s.events.find((e) => e.type === "signal" && e.symbol === "GE" && e.reason.includes("ANTI-STALL"));
+    const pltr = s.events.find((e) => e.type === "signal" && e.symbol === "PLTR" && e.reason.includes("ANTI-STALL"));
+    check("GE sized at 20% of the $10k book: 5 shares @ $350",
+      !!ge && ge.qty === 5 && ge.reason.includes("5 shares"),
+      ge?.reason);
+    check("PLTR sized at 20% of the $10k book: 10 shares @ $190",
+      !!pltr && pltr.qty === 10 && pltr.reason.includes("10 shares"),
+      pltr?.reason);
+    check("decision names the scan run (as-of 2026-11-18), the 10-session stall and the SPY override",
+      !!ge && ge.reason.includes("scan as-of 2026-11-18") &&
+      ge.reason.includes("10 trading days") &&
+      ge.reason.includes("SPY-regime gate overridden"),
+      ge?.reason);
+  }
+
+  console.log("— T5: last trade 2 sessions ago — NOT stalled, no stall-buy —");
+  {
+    const s = bootStall({
+      lastTradeDate: "2026-11-16",
+      scanStocks: [
+        { ticker: "GE", day_pct: 3.41 },
+        { ticker: "PLTR", day_pct: 2.16 },
+      ],
+    });
+    await sleep(900);
+    check("no orders and no ANTI-STALL decision when she traded recently",
+      s.broker.createdOrders.length === 0 &&
+      !s.events.some((e) => e.reason.includes("ANTI-STALL")),
+      `orders=${JSON.stringify(s.broker.createdOrders)} events=${s.events.length}`);
+  }
+
+  console.log("— T6: stalled but no scan file — no trade, decision logged —");
+  {
+    const s = bootStall({ lastTradeDate: "2026-11-04", scanStocks: null });
+    await sleep(900);
+    check("no orders without a scan file",
+      s.broker.createdOrders.length === 0,
+      JSON.stringify(s.broker.createdOrders));
+    check("a decision records the stall and the missing scan",
+      s.events.some((e) => e.type === "signal" && e.reason.includes("ANTI-STALL") && e.reason.includes("no usable scan")),
+      s.events.map((e) => e.reason).join(" | "));
+  }
+
+  console.log("— T7: top mover already held — next movers take the slots —");
+  {
+    const s = bootStall({
+      lastTradeDate: "2026-11-04",
+      scanStocks: [
+        { ticker: "GE", day_pct: 3.41 },
+        { ticker: "PLTR", day_pct: 2.16 },
+        { ticker: "RTX", day_pct: 1.0 },
+      ],
+      held: [{ symbol: "GE", qty: 5, entryPrice: 350, close: 350 }],
+    });
+    await sleep(900);
+    const buys = s.broker.createdOrders.filter((o) => o.side === "buy");
+    check("no duplicate buy for the held GE; PLTR and RTX bought instead",
+      buys.length === 2 &&
+      buys.some((o) => o.symbol === "PLTR") &&
+      buys.some((o) => o.symbol === "RTX") &&
+      !buys.some((o) => o.symbol === "GE"),
+      JSON.stringify(buys));
+    check("held GE stays tracked with no exit (flat at its 50DMA)",
+      entriesOf(s.statePath).GE !== undefined &&
+      !s.broker.closedSymbols.includes("GE"),
+      `closed=${JSON.stringify(s.broker.closedSymbols)}`);
+  }
+
+  console.log("— T8: stalled but daily loss cap hit — stall-buy REJECTED, no trade —");
+  {
+    const s = bootStall({
+      lastTradeDate: "2026-11-04",
+      scanStocks: [
+        { ticker: "GE", day_pct: 3.41 },
+        { ticker: "PLTR", day_pct: 2.16 },
+      ],
+      realizedToday: -200,
+    });
+    await sleep(900);
+    check("no orders when the daily loss cap is hit (override covers SPY only)",
+      s.broker.createdOrders.length === 0,
+      JSON.stringify(s.broker.createdOrders));
+    check("a decision records the ANTI-STALL rejection and the loss cap",
+      s.events.some((e) => e.type === "signal" && e.reason.includes("ANTI-STALL") &&
+        e.reason.includes("REJECTED") && e.reason.includes("daily loss cap hit")),
+      s.events.map((e) => e.reason).join(" | "));
   }
 
   console.log(

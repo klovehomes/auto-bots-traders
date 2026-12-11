@@ -14,6 +14,11 @@ import type {
 } from "./alpaca.js";
 import type { ControlClient, PendingLiquidation } from "./control.js";
 import { priorHigh, rsiWilder, sma, type DailyBar } from "./indicators.js";
+import {
+  ANTI_STALL_MIN_MCAP_B,
+  readLatestScan,
+  sessionsSinceTrade,
+} from "./scan.js";
 
 /**
  * PHASE 1 — Trendia on the Alpaca PAPER account with real market data.
@@ -31,6 +36,14 @@ import { priorHigh, rsiWilder, sma, type DailyBar } from "./indicators.js";
  *   checked intraday on live prices — are GONE, as is the old
  *   close-below-the-50DMA exit this rule replaces. SPY losing its own
  *   uptrend blocks new entries ("cash is a position" — her philosophy).
+ * - v41 anti-stall (Keith, 2026-12-10): if she has not executed a
+ *   trade on any stock in 5 trading days, she buys the top 2 movers
+ *   by Day % from the latest close-based $200B four-category scan
+ *   (scan.ts reads the daily JSON the scan service writes), each up
+ *   to 20% of book, at market open. The stall-buy overrides the SPY
+ *   regime gate; every other Risk Gate check still applies, and a
+ *   stall-buy (or its rejection) is logged as a decision noting the
+ *   inactivity trigger and the scan run it came from.
  * - Every entry/exit decision is written as a full decision record on the
  *   event stream: trigger text, indicator values at signal time, a
  *   snapshot of the params in force, and the Risk Gate verdict. Gate-
@@ -66,6 +79,21 @@ const LEGACY_STARTING_CAPITAL = 5000;
 /** Tick cadence; overridable for tests (PAPER_TICK_MS). */
 const TICK_MS = Number(process.env.PAPER_TICK_MS ?? 30_000) || 30_000;
 const BARS_LOOKBACK_DAYS = 420;
+
+/**
+ * Anti-stall rule (v41, Keith 2026-12-10): if she has not executed a
+ * trade on any stock in this many trading days, she buys the top 2
+ * movers of the latest $200B four-category scan. The stall-buy
+ * overrides the SPY-regime gate — it fires even when SPY is below
+ * its 200DMA — but every other Risk Gate check still applies.
+ */
+const ANTI_STALL_INACTIVITY_SESSIONS = 5;
+/** How many movers from the top of the scan list a stall-buy takes. */
+const ANTI_STALL_TOP_N = 2;
+/** A scan older than this many completed sessions is stale: no trade. */
+const ANTI_STALL_MAX_SCAN_AGE_SESSIONS = 5;
+/** Where the daily scan JSONs land; overridable (TRENDIA_SCAN_DIR). */
+const DEFAULT_SCAN_DIR = "data/scan-mcap200";
 
 export interface PaperControl {
   isHalted: (codename: string) => boolean;
@@ -116,6 +144,13 @@ interface PaperState {
   pendingExits: PendingExit[];
   lastEvalDate: string | null;
   decisionCounter: number;
+  /**
+   * ET date of the last EXECUTED trade (entry or exit fill), or null
+   * if she has never traded. Drives the v41 anti-stall timer:
+   * sessions are counted off completed SPY bar dates, so weekends
+   * and holidays never count. A null means stalled by definition.
+   */
+  lastTradeDate: string | null;
 }
 
 interface TrendiaParams {
@@ -180,6 +215,14 @@ export function startPaperTrader(
   };
   const statePath =
     process.env.PAPER_STATE_PATH ?? "data/paper-trendia-state.json";
+  /**
+   * v41 anti-stall: read once at boot, like PAPER_STATE_PATH — the
+   * scan dir is runner config, not per-evaluation state, and reading
+   * it here keeps concurrent runners (harness) from seeing each
+   * other's value. In compose this is /data/scan-mcap200 on the
+   * shared fleet-data volume; locally it defaults to data/scan-mcap200.
+   */
+  const scanDir = process.env.TRENDIA_SCAN_DIR ?? DEFAULT_SCAN_DIR;
 
   const freshState = (): PaperState => ({
     startCapital: STARTING_CAPITAL,
@@ -190,6 +233,7 @@ export function startPaperTrader(
     pendingExits: [],
     lastEvalDate: null,
     decisionCounter: 0,
+    lastTradeDate: null,
   });
 
   let state: PaperState = freshState();
@@ -277,7 +321,8 @@ export function startPaperTrader(
 
   const paramsSnapshot = (): string =>
     `params snapshot: max_position_pct ${params.maxPositionPct}, min_notional ${money(params.minNotional)}, max_positions ${params.maxPositions}, ` +
-    `exit_rule: sell only on a daily close more than ${params.exitBelow50dmaPct}% below the 50DMA (close < 50DMA × ${(1 - params.exitBelow50dmaPct / 100).toFixed(2)}), daily_loss_cap ${params.maxDailyLossPct}%`;
+    `exit_rule: sell only on a daily close more than ${params.exitBelow50dmaPct}% below the 50DMA (close < 50DMA × ${(1 - params.exitBelow50dmaPct / 100).toFixed(2)}), daily_loss_cap ${params.maxDailyLossPct}%, ` +
+    `anti_stall: if no executed trade in ${ANTI_STALL_INACTIVITY_SESSIONS} trading days, buy the top ${ANTI_STALL_TOP_N} movers of the latest $${ANTI_STALL_MIN_MCAP_B}B four-category scan, each up to ${params.maxPositionPct}% of book — the stall-buy overrides the SPY-regime gate`;
 
   let haltCancelHandled = false;
   let booted = false;
@@ -323,6 +368,8 @@ export function startPaperTrader(
           decisionId: p.decisionId,
         };
         state.pendingEntries = state.pendingEntries.filter((x) => x.orderId !== p.orderId);
+        // v41 anti-stall timer: an executed entry is a trade.
+        state.lastTradeDate = etDate();
         emit(
           {
             type: "open", symbol: p.symbol, side: "buy", qty: order.filledQty,
@@ -351,6 +398,8 @@ export function startPaperTrader(
         state.realizedTotal = round2(state.realizedTotal + pnl);
         const day = etDate();
         state.realizedByDay[day] = round2((state.realizedByDay[day] ?? 0) + pnl);
+        // v41 anti-stall timer: an executed exit is a trade too.
+        state.lastTradeDate = day;
         delete state.entries[p.symbol];
         state.pendingExits = state.pendingExits.filter((x) => x.orderId !== p.orderId);
         emit(
@@ -392,11 +441,74 @@ export function startPaperTrader(
     return decisionId;
   }
 
+  /**
+   * Size one entry at `lastClose`: max_position_pct of the book,
+   * floored by the minimum purchase. Shared by normal entries and
+   * the v41 anti-stall buys so the two paths can never drift apart.
+   */
+  function sizeEntry(lastClose: number): { qty: number; estCost: number } {
+    const target = bookEquity() * (params.maxPositionPct / 100);
+    let qty = Math.floor(target / lastClose);
+    let estCost = qty * lastClose;
+    // Minimum purchase (Keith, 2026-11-14): no position smaller than
+    // $95 notional. The 20% sizing already lands near $2,000 on a
+    // $10,000 book, so this only ever binds for a very high-priced
+    // name — but the floor is enforced, not assumed.
+    if (qty >= 1 && estCost < params.minNotional) {
+      qty = Math.ceil(params.minNotional / lastClose);
+      estCost = qty * lastClose;
+    }
+    return { qty, estCost };
+  }
+
+  /**
+   * The Risk Gate for a new buy, shared by normal entries and the
+   * v41 anti-stall buys. `regimeVerdict` is the SPY-regime rejection
+   * (or null when the regime is fine) — the stall-buy passes null:
+   * it OVERRIDES the SPY gate (Keith, 2026-12-10). Every other
+   * check — daily loss cap, max positions, one-share-affordability,
+   * book fully committed — still applies to stall-buys.
+   */
+  function gateEntry(
+    lastClose: number,
+    regimeVerdict: string | null,
+  ): { qty: number; estCost: number; verdict: string | null } {
+    const { qty, estCost } = sizeEntry(lastClose);
+    const openCount =
+      Object.keys(state.entries).length + state.pendingEntries.length;
+    const dailyCapHit =
+      realizedToday() <= -((params.maxDailyLossPct / 100) * state.startCapital);
+    const committed =
+      Object.values(state.entries).reduce(
+        (sum, e) => sum + e.entryPrice * e.qty,
+        0,
+      ) + state.pendingEntries.reduce((sum, p) => sum + p.estCost, 0);
+    const target = bookEquity() * (params.maxPositionPct / 100);
+    let verdict: string | null = null;
+    if (regimeVerdict !== null) {
+      verdict = regimeVerdict;
+    } else if (dailyCapHit) {
+      verdict = `daily loss cap hit — realized ${money(realizedToday())} today vs cap ${money(-((params.maxDailyLossPct / 100) * state.startCapital))}`;
+    } else if (openCount >= params.maxPositions) {
+      verdict = `max positions reached (${openCount}/${params.maxPositions})`;
+    } else if (qty < 1) {
+      verdict = `one share (${money(lastClose)}) exceeds the ${params.maxPositionPct}% position cap (${money(target)})`;
+    } else if (committed + estCost > bookEquity()) {
+      verdict = `the ${money(state.startCapital)} book is fully committed (${money(committed)} open + ${money(estCost)} new > ${money(bookEquity())})`;
+    }
+    return { qty, estCost, verdict };
+  }
+
   /** The daily signal evaluation on completed bars. */
   async function evaluate(): Promise<void> {
     const startISO = new Date(Date.now() - BARS_LOOKBACK_DAYS * 86_400_000).toISOString();
     const barsBySymbol = new Map<string, DailyBar[]>();
-    for (const symbol of [...params.universe, "SPY"]) {
+    // v41: exits must be evaluated for tracked entries even when the
+    // symbol is not in her .md universe — a stall-buy can put her in
+    // a scan name (e.g. GE) her universe never listed, and it still
+    // needs its 50DMA exit. Entries stay universe-only (guard below).
+    const evalSymbols = [...new Set([...params.universe, ...Object.keys(state.entries)])];
+    for (const symbol of [...evalSymbols, "SPY"]) {
       barsBySymbol.set(symbol, completedBars(await client.getDailyBars(symbol, startISO)));
     }
     const spyBars = barsBySymbol.get("SPY") ?? [];
@@ -412,7 +524,7 @@ export function startPaperTrader(
     let entriesSubmitted = 0;
     let rejected = 0;
 
-    for (const symbol of params.universe) {
+    for (const symbol of evalSymbols) {
       const bars = barsBySymbol.get(symbol) ?? [];
       const closes = bars.map((b) => b.close);
       const last = bars[bars.length - 1];
@@ -446,6 +558,12 @@ export function startPaperTrader(
       if (held.has(symbol) || state.pendingEntries.some((p) => p.symbol === symbol)) {
         continue; // held but untracked (adopted positions are tracked; safety net)
       }
+      // v41: a tracked symbol outside her universe gets exits only —
+      // never a normal entry. (A stall-buy can hold such a symbol.)
+      if (!params.universe.includes(symbol)) {
+        noSignal += 1;
+        continue;
+      }
 
       // Entry filters, exactly as trendia.md states them.
       const breakout = priorHigh(bars, 20);
@@ -462,39 +580,13 @@ export function startPaperTrader(
         `20-day breakout: close ${money(last.close)} above prior 20-day high ${money(breakout!)}; ` +
         `RSI(14) ${rsi!.toFixed(1)} (band 55–80); close above 200DMA ${money(sma200!)}; 50DMA ${money(sma50!)} above 200DMA`;
 
-      // ---- Risk Gate -------------------------------------------------
-      const openCount =
-        Object.keys(state.entries).length + state.pendingEntries.length;
-      const dailyCapHit =
-        realizedToday() <= -((params.maxDailyLossPct / 100) * state.startCapital);
-      const committed = Object.values(state.entries).reduce(
-        (sum, e) => sum + e.entryPrice * e.qty,
-        0,
-      ) + state.pendingEntries.reduce((sum, p) => sum + p.estCost, 0);
-      const target = bookEquity() * (params.maxPositionPct / 100);
-      let qty = Math.floor(target / last.close);
-      let estCost = qty * last.close;
-      // Minimum purchase (Keith, 2026-11-14): no position smaller than
-      // $95 notional. The 20% sizing already lands near $2,000 on a
-      // $10,000 book, so this only ever binds for a very high-priced
-      // name — but the floor is enforced, not assumed.
-      if (qty >= 1 && estCost < params.minNotional) {
-        qty = Math.ceil(params.minNotional / last.close);
-        estCost = qty * last.close;
-      }
-
-      let verdict: string | null = null;
-      if (!regimeOk) {
-        verdict = `SPY is not in an uptrend (close ${money(spyLast)} vs 200DMA ${spy200 ? money(spy200) : "n/a"}) — cash is a position`;
-      } else if (dailyCapHit) {
-        verdict = `daily loss cap hit — realized ${money(realizedToday())} today vs cap ${money(-((params.maxDailyLossPct / 100) * state.startCapital))}`;
-      } else if (openCount >= params.maxPositions) {
-        verdict = `max positions reached (${openCount}/${params.maxPositions})`;
-      } else if (qty < 1) {
-        verdict = `one share (${money(last.close)}) exceeds the ${params.maxPositionPct}% position cap (${money(target)})`;
-      } else if (committed + estCost > bookEquity()) {
-        verdict = `the ${money(state.startCapital)} book is fully committed (${money(committed)} open + ${money(estCost)} new > ${money(bookEquity())})`;
-      }
+      // ---- Risk Gate (shared with the v41 anti-stall buys) --------
+      const { qty, estCost, verdict } = gateEntry(
+        last.close,
+        regimeOk
+          ? null
+          : `SPY is not in an uptrend (close ${money(spyLast)} vs 200DMA ${spy200 ? money(spy200) : "n/a"}) — cash is a position`,
+      );
 
       if (verdict !== null) {
         rejected += 1;
@@ -508,8 +600,8 @@ export function startPaperTrader(
       const decisionId = emit({
         type: "signal", symbol, side: "buy", qty, price: round2(last.close), pnl: null,
         reason:
-          `PAPER · ENTRY signal — ${indicators} · Risk Gate: APPROVED — ${params.maxPositionPct}% of the ${money(bookEquity())} book = ${money(target)} → ${qty} shares ≈ ${money(estCost)}; ` +
-          `positions ${openCount}/${params.maxPositions}; SPY uptrend intact · ${paramsSnapshot()} · order: market-on-open, fills at the next session open`,
+          `PAPER · ENTRY signal — ${indicators} · Risk Gate: APPROVED — ${params.maxPositionPct}% of the ${money(bookEquity())} book = ${money(bookEquity() * (params.maxPositionPct / 100))} → ${qty} shares ≈ ${money(estCost)}; ` +
+          `positions ${Object.keys(state.entries).length + state.pendingEntries.length}/${params.maxPositions}; SPY uptrend intact · ${paramsSnapshot()} · order: market-on-open, fills at the next session open`,
       });
       const order: AlpacaOrder = await client.createOrder({
         symbol, qty, side: "buy", type: "market", timeInForce: "opg",
@@ -522,12 +614,128 @@ export function startPaperTrader(
       save();
     }
 
+    // v41 anti-stall: runs after the normal signals, so a stall-buy
+    // can fire on a day her breakout screen is quiet.
+    await maybeStallBuy(spyBars, held);
+
     state.lastEvalDate = etDate();
     save();
     console.log(
       `[paper] ${bot.name}: daily evaluation complete — ${entriesSubmitted} entries submitted, ` +
         `${rejected} gate rejections, ${noSignal} no-signal; SPY regime ${regimeOk ? "OK" : "OFF"}; book equity ${money(bookEquity())}`,
     );
+  }
+
+  /**
+   * v41 anti-stall (Keith, 2026-12-10): if she has not EXECUTED a
+   * trade (buy or sell) on any stock in
+   * ANTI_STALL_INACTIVITY_SESSIONS trading days, buy the top
+   * ANTI_STALL_TOP_N movers by Day % from the latest $200B
+   * four-category scan. Sessions are counted off completed SPY bar
+   * dates, so weekends and holidays never count; a book that has
+   * never traded counts as stalled.
+   *
+   * The scan is the selection mechanism — no breakout/RSI/trend
+   * gates are applied to the movers, and the stall-buy OVERRIDES
+   * the SPY-regime gate (it fires even when SPY is below its
+   * 200DMA). Every other Risk Gate check still applies (daily loss
+   * cap, max positions, affordability, book committed), and a
+   * rejection is logged as a decision with no trade, exactly like a
+   * rejected normal entry. A mover that is already held or already
+   * on its way in is skipped and the next mover down the list takes
+   * its slot, so one stall-buy still aims for two fresh positions.
+   * The scan must be fresh (as-of within
+   * ANTI_STALL_MAX_SCAN_AGE_SESSIONS completed sessions of the
+   * latest bar) and must be the $200B list — the reader rejects
+   * anything else. No usable scan means no trade, logged as a
+   * decision, and the written briefing is never held up by it.
+   */
+  async function maybeStallBuy(spyBars: DailyBar[], held: Set<string>): Promise<void> {
+    const barDates = spyBars.map((b) => b.date);
+    if (barDates.length === 0) return; // no trading calendar to count against
+    const sessions = sessionsSinceTrade(state.lastTradeDate, barDates);
+    if (sessions < ANTI_STALL_INACTIVITY_SESSIONS) return;
+    const stallText =
+      state.lastTradeDate === null
+        ? "never traded"
+        : `${sessions} trading days with no executed trade (last trade ${state.lastTradeDate})`;
+    const read = readLatestScan(scanDir);
+    if ("error" in read) {
+      emit({
+        type: "signal", symbol: null, side: null, qty: null, price: null, pnl: null,
+        reason: `PAPER · ANTI-STALL — ${stallText} but no usable scan: ${read.error} — no stall-buy · ${paramsSnapshot()}`,
+      });
+      return;
+    }
+    const scan = read.scan;
+    const latestBarDate = barDates[barDates.length - 1]!;
+    if (scan.asOf > latestBarDate) {
+      emit({
+        type: "signal", symbol: null, side: null, qty: null, price: null, pnl: null,
+        reason: `PAPER · ANTI-STALL — ${stallText} but the latest scan is as-of ${scan.asOf}, after the latest completed bar ${latestBarDate} — no stall-buy · ${paramsSnapshot()}`,
+      });
+      return;
+    }
+    const scanAge = sessionsSinceTrade(scan.asOf, barDates);
+    if (scanAge > ANTI_STALL_MAX_SCAN_AGE_SESSIONS) {
+      emit({
+        type: "signal", symbol: null, side: null, qty: null, price: null, pnl: null,
+        reason: `PAPER · ANTI-STALL — ${stallText} but the latest scan (as-of ${scan.asOf}) is ${scanAge} sessions old (max ${ANTI_STALL_MAX_SCAN_AGE_SESSIONS}) — stale, no stall-buy · ${paramsSnapshot()}`,
+      });
+      return;
+    }
+    const startISO = new Date(Date.now() - BARS_LOOKBACK_DAYS * 86_400_000).toISOString();
+    let bought = 0;
+    for (const stock of scan.stocks) {
+      if (bought >= ANTI_STALL_TOP_N) break;
+      if (
+        held.has(stock.ticker) ||
+        state.entries[stock.ticker] ||
+        state.pendingEntries.some((p) => p.symbol === stock.ticker)
+      ) {
+        continue; // already held or on its way in — next mover takes the slot
+      }
+      const dayPct = `${stock.dayPct >= 0 ? "+" : ""}${stock.dayPct.toFixed(2)}%`;
+      const bars = completedBars(await client.getDailyBars(stock.ticker, startISO));
+      const last = bars[bars.length - 1];
+      if (!last) {
+        emit({
+          type: "signal", symbol: stock.ticker, side: "buy", qty: null, price: null, pnl: null,
+          reason: `PAPER · ANTI-STALL — ${stock.ticker} is a top-${ANTI_STALL_TOP_N} scan mover (Day ${dayPct}, scan as-of ${scan.asOf}) but no completed bars came back — skipped · ${paramsSnapshot()}`,
+        });
+        continue;
+      }
+      // The stall-buy OVERRIDES the SPY-regime gate (Keith,
+      // 2026-12-10): regimeVerdict null. Every other check applies.
+      const { qty, estCost, verdict } = gateEntry(last.close, null);
+      if (verdict !== null) {
+        emit({
+          type: "signal", symbol: stock.ticker, side: "buy", qty, price: round2(last.close), pnl: null,
+          reason: `PAPER · ANTI-STALL entry signal — ${stock.ticker} top-${ANTI_STALL_TOP_N} scan mover (Day ${dayPct}, scan as-of ${scan.asOf}) @ ${money(last.close)} · Risk Gate: REJECTED — ${verdict} · SPY-regime gate overridden for stall-buys · ${paramsSnapshot()}`,
+        });
+        continue;
+      }
+      const decisionId = emit({
+        type: "signal", symbol: stock.ticker, side: "buy", qty, price: round2(last.close), pnl: null,
+        reason:
+          `PAPER · ANTI-STALL ENTRY signal — ${stock.ticker} top-${ANTI_STALL_TOP_N} mover of the $${ANTI_STALL_MIN_MCAP_B}B four-category scan (Day ${dayPct}, scan as-of ${scan.asOf}); ${stallText} · Risk Gate: APPROVED — ${params.maxPositionPct}% of the ${money(bookEquity())} book = ${money(bookEquity() * (params.maxPositionPct / 100))} → ${qty} shares ≈ ${money(estCost)}; ` +
+          `SPY-regime gate overridden for stall-buys · ${paramsSnapshot()} · order: market-on-open, fills at the next session open`,
+      });
+      const order: AlpacaOrder = await client.createOrder({
+        symbol: stock.ticker, qty, side: "buy", type: "market", timeInForce: "opg",
+      });
+      state.pendingEntries.push({
+        orderId: order.id, symbol: stock.ticker, qty, estCost,
+        decisionId, reason: `anti-stall top-${ANTI_STALL_TOP_N} scan mover (as-of ${scan.asOf}, Day ${dayPct})`,
+      });
+      bought += 1;
+      save();
+    }
+    if (bought > 0) {
+      console.log(
+        `[paper] ${bot.name}: anti-stall buy submitted for ${bought} scan mover(s) (scan as-of ${scan.asOf})`,
+      );
+    }
   }
 
   /** Kill + liquidate for this bot: cancel orders, close positions, report. */
