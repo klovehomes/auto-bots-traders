@@ -1,8 +1,8 @@
 # v24 — Market weather inside the hub dome
 
-Keith's request (2026-11-11): *"add an animation inside of that glowing dome that displays weather — we are in breakout weather or downturn weather for the day. The breakout should show green sparklies inside the dome and on downturn days it should look like a mini red meteor shower inside the dome."*
+User's request (2026-11-11): *"add an animation inside of that glowing dome that displays weather — we are in breakout weather or downturn weather for the day. The breakout should show green sparklies inside the dome and on downturn days it should look like a mini red meteor shower inside the dome."*
 
-Built locally on v23 (`41a8c78`). **Not pushed** — parent presents, Keith approves the push.
+Built locally on v23 (`41a8c78`). **Not pushed** — parent presents, User approves the push.
 
 ## What you will see
 
@@ -43,9 +43,9 @@ If the engine has never reported (first seconds of a first-ever boot), the dome 
 - **New harness `app/tools/test-weather-v24.ts`: 32/32** — classification fixtures (breakout by 20-day high, breakout by day gain, downturn by day loss, downturn by 20-day low on a small-loss day, flat-day sign fallback both ways, both ±0.75% boundaries), intensity floor/cap/monotonicity, the three `weatherFromBars` day-selection cases + insufficient-history null, `weatherModeFor` payload→mode selection incl. the null default, particle population scaling/caps/small-screen, and source pins proving the shipped App/Landscape/API/engine wiring.
 - **Live end-to-end (sandbox, sim mode)**: booted the real API + engine; the engine judged the day at boot and reported it; `GET /weather` returned `{"kind":"breakout","spyChangePct":0,"source":"sim",…}` and the state file persisted on disk.
 - **Regressions, all green**: typecheck (4 packages) + full build; landscape v18 15/15; Vega 55/55; Snapback 49/49; Wesley 22/22; PolyCrypt 21/21; Kalshi 20/20; mode 36/36; history v19 25/25; keys v21 32/32; keys v21.1 34/34; option-contracts v23 21/21; reset v22 21/21; boot smoke 11/11. Built web bundle grep-verified for `"v24"`, `Breakout weather`, `Downturn weather`, and the `weather-chip` class.
-- **Honest limit**: the sandbox cannot screenshot the live Three.js scene. The particle math, bounds, counts, and state flow are harness- and source-verified, but the *look* — sparkle density against the dome glass, meteor streak length — gets its first visual check on Keith's screen after deploy, same as the v18 pulse fix.
+- **Honest limit**: the sandbox cannot screenshot the live Three.js scene. The particle math, bounds, counts, and state flow are harness- and source-verified, but the *look* — sparkle density against the dome glass, meteor streak length — gets its first visual check on User's screen after deploy, same as the v18 pulse fix.
 
-## Keith's steps after the push
+## User's steps after the push
 
 1. On the Mac: `git pull --rebase` in the clone, then in `app/`: `docker compose up -d --build` (header will read **Build v24**).
 2. Open the dashboard: within a few seconds of engine boot the chip appears over the landscape and the dome fills with the day's weather.

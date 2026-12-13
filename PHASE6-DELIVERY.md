@@ -14,7 +14,7 @@ actually did:
 - **B.** Snapback entered TSLA twice on the RSI(2) leg while price
   was **above** the 20-day mean ($389.03 / $388.54 vs mean $382.84),
   so her price ≥ mean exit was already true at entry and both
-  positions closed within minutes (−$1.12, −$1.80). Keith:
+  positions closed within minutes (−$1.12, −$1.80). User:
   *"We are not trying to build a day trading bot here."*
 - **C.** Vega's SMCI and RBLX signals died on chain-fetch HTTP 404s
   with only a console warning — no decision record. Fetch failures
@@ -77,7 +77,7 @@ ring held exactly chatter #2000–#2999, and a reload from disk
 preserved both buckets and the sequence counter.
 
 Flush discipline: decision appends persist **synchronously**
-(they're rare and they're the record Keith reads); other appends
+(they're rare and they're the record User reads); other appends
 are batched by a 2 s background flusher (unref'd timer), and the
 store flushes on API shutdown (`onClose` hook).
 

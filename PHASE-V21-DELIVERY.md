@@ -1,6 +1,6 @@
 # Phase v21 — Local key-file loader + paper trading for all five bots
 
-Keith's direction (2026-11-10): the app pulls the keys it needs for
+User's direction (2026-11-10): the app pulls the keys it needs for
 Alpaca and Kalshi **paper** trading from a **local text file** on his
 Mac (a vault integration comes later — the loader is designed so the
 source can be swapped), and **all five bots can paper trade**.
@@ -9,7 +9,7 @@ source can be swapped), and **all five bots can paper trade**.
 env override still wins).
 
 Local commit on `dev`, on top of v20 (`0f93dbe`). **Not pushed** —
-Keith reviews first, as always.
+User reviews first, as always.
 
 ---
 
@@ -143,7 +143,7 @@ max 3 positions, market orders with `gtc` (crypto time-in-force).
 State-only reconcile with the `BTC/USD` ↔ `BTCUSD` symbol mapping;
 foreign crypto positions are never adopted or sold. One honest
 limit: Alpaca's paper crypto book is thinner than live — fills on
-Keith's Mac are the real check.
+User's Mac are the real check.
 
 ### Prediction sleeve — Kalshi demo
 
@@ -207,7 +207,7 @@ positions — harness-checked for both new runners).
 **Limits, stated plainly**: every broker interaction above is
 mocked or fake-keyed. The sandbox cannot reach Alpaca (its egress
 proxy rejects the host) and holds no real keys — by design. The
-first live-paper confirmation happens on Keith's Mac: real Alpaca
+first live-paper confirmation happens on User's Mac: real Alpaca
 paper fills for Trendia/Snapback/Wesley (+ Vega with
 `VEGA_SHADOW=false`), real Alpaca paper crypto fills, and real
 Kalshi demo fills. Kalshi demo's book is simulated, so demo fills
@@ -220,7 +220,7 @@ a behavior-identical one-line change (the raw version is captured
 before narrowing) — flagged here so it isn't mistaken for a v21
 feature change.
 
-## Keith's Mac setup (one time)
+## User's Mac setup (one time)
 
 1. Create the keys file from the template:
    `cp app/keys.example.txt ~/traderbot-keys.txt` (or copy the
@@ -258,7 +258,7 @@ Inside a container that path does not exist, so the read always
 failed and Kalshi always reported not loaded with "the Kalshi
 private key file could not be read" — no matter where the .pem sat
 on the Mac. Alpaca was unaffected (its values are inline in the
-keys file), which is exactly the split Keith's dashboard showed:
+keys file), which is exactly the split User's dashboard showed:
 Alpaca ✓ (file) · Kalshi ✗. First live-paper confirmation for
 Alpaca happened that evening; Kalshi was blocked by this gap.
 

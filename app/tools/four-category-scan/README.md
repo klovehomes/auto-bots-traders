@@ -29,7 +29,7 @@ logs a decision and makes no trade when no scan file is present.
 `docker-compose.yml` runs this as the `scan` service (shared
 `fleet-data` volume) and sets `TRENDIA_SCAN_DIR=/data/scan-mcap200`
 on the engine. No API keys: yfinance is public market data. Deploy
-is Keith's normal step — `git pull` + `docker compose up -d --build`
+is User's normal step — `git pull` + `docker compose up -d --build`
 — and the first scan lands within minutes of the container starting.
 
 ## Checking it

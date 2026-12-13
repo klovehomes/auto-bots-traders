@@ -6,7 +6,7 @@ leaderboard, and the decision modal.
 
 ## Defaults
 
-Each built-in bot has an approved default portrait (Keith's character
+Each built-in bot has an approved default portrait (User's character
 art, approved 2026-11-01). The app serves them from
 `packages/web/public/avatars/`, mapped by bot codename in
 `packages/web/src/avatars.tsx` (`DEFAULT_AVATARS`):
@@ -19,7 +19,7 @@ art, approved 2026-11-01). The app serves them from
 | `vega` | `public/avatars/vega.webp` | `~/workspace/trading-bots/avatars/vega_avatar_v3.webp` |
 | `polycrypt9000` | `public/avatars/polycrypt9000.webp` | `~/workspace/trading-bots/avatars/polycrypt9000_avatar_v5.webp` |
 
-**Default swap (Keith's direction, 2026-11-01):** the *defaults* for two
+**Default swap (User's direction, 2026-11-01):** the *defaults* for two
 bots are crossed — in `DEFAULT_AVATARS`, codename `snapback` resolves to
 `/avatars/vega.webp` and codename `vega` resolves to
 `/avatars/snapback.webp`. The files keep their names (the Snapback file
@@ -28,7 +28,7 @@ pink-streaked woman), and the picker library still lists each portrait
 under its own bot — only the per-bot default resolution changed. A saved
 picker pick still overrides the default, as before.
 
-**Skin-tone revisions (Keith's direction, 2026-11-01):** two portrait
+**Skin-tone revisions (User's direction, 2026-11-01):** two portrait
 files were re-toned and their contents replaced in place (same served
 filenames, so the picker library entries update automatically):
 `trendia.webp` now holds Trendia with warm medium-brown skin (source
@@ -52,7 +52,7 @@ the avatar picker for that bot. The picker offers the whole library —
 `AVATAR_LIBRARY` in `src/avatars.tsx`:
 
 - **Portraits** (5): the default portraits above.
-- **Robot set** (15): Astro Bot-style robots cropped from Keith's 3×3
+- **Robot set** (15): Astro Bot-style robots cropped from User's 3×3
   grid (`astro-1.webp` … `astro-9.webp`) plus six generated companions
   matched to the bots (`astro-trendia`, `astro-snapback`, `astro-vega`,
   `astro-wesley`, `astro-polycrypt`, `astro-eth`).

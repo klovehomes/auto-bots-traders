@@ -1,6 +1,6 @@
 # Trader Bots — App
 
-TypeScript monorepo (npm workspaces) for Keith's five-bot trader team.
+TypeScript monorepo (npm workspaces) for User's five-bot trader team.
 This is the **Phase 0 scaffold** from `../PLAN.md`: the bot `.md` loader,
 the event bus, an Alpaca connection check, and a placeholder landscape
 page — packaged for Docker Compose from day one. No real trading yet;

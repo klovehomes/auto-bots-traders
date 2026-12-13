@@ -1,6 +1,6 @@
 # Phase v22 — Reset All Data in the armed kill-switch bar
 
-Keith's direction (2026-11-10): *"Add another option that appears
+User's direction (2026-11-10): *"Add another option that appears
 when the kill switch is enabled that allows a user to reset the
 trade history back to blank and the dollar amount back to the
 initial amount. It's like a reset all data function. For the next
@@ -11,11 +11,11 @@ under "Trader Bot Landscape" from v20; the `BUILD_VERSION` env
 override still wins).
 
 Local commit on `dev`, on top of v21.1 (`ad44a65`). Push to dev was
-pre-approved by Keith in the request itself.
+pre-approved by User in the request itself.
 
 ---
 
-## Keith's 20-second user guide
+## User's 20-second user guide
 
 1. Flip the **arm switch** in the kill-switch bar (same switch that
    arms Kill / Kill + Liquidate).
@@ -192,7 +192,7 @@ covered by construction + Leg 2: the reset path is mode-independent
 (the coordinator and the PaperControl seam are shared; the runners
 are the paper book owners), and the coordinator runs in every mode.
 A live paper-mode end-to-end (real Alpaca paper account) remains
-Keith-side verification on the Mac, as with v21 — this sandbox
+User-side verification on the Mac, as with v21 — this sandbox
 cannot reach Alpaca.
 
 ## Files changed

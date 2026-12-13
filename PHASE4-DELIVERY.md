@@ -164,7 +164,7 @@ this is a required safety fix, not a refactor:**
   Running the simulator for every bot instead." No fabricated
   connection.
 
-## Boot / verification lines Keith should see (Mac, after restart)
+## Boot / verification lines User should see (Mac, after restart)
 
 ```
 [engine] MODE=paper — Trendia trades the Alpaca paper account on real market data; Vega runs his Phase 3 options pipeline (...); Snapback trades real paper entries/exits on her hourly mean-reversion runner; Wesley and PolyCrypt9000 stay on the simulator

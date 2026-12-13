@@ -37,7 +37,7 @@ real market data. Everything else about the stack is unchanged.
   `SIM ·`) until their strategy plugins land in Phase 3. Trendia's
   reasons say `PAPER ·`.
 
-## Keith's steps to run it
+## User's steps to run it
 
 Your `.env` (in the `app` folder) already has the keys. Two things left:
 

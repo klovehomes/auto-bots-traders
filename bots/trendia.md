@@ -12,8 +12,8 @@ schedule: evaluate at market close, trade next open
 rules:
   trend_filter: price above 200DMA and 50DMA above 200DMA
   entry: 20-day high breakout with RSI(14) between 55 and 80
-  exit: sell only when the daily close falls more than 4% below the 50-day moving average (close < 50DMA × 0.96) — the ONLY sell trigger; no trailing stop and no hard stop loss (Keith, 2026-11-19 — hold positions longer)
-  anti_stall: if no executed trade (buy or sell) on any stock in 5 trading days, buy the top 2 movers by Day % from the latest close-based $200B four-category scan (BEARISH-TO-BULLISH MOVERS), each up to 20% of book; the stall-buy overrides the SPY-regime gate (fires even when SPY is below its 200DMA); entries at market open; exits per the normal rule (Keith, 2026-12-10)
+  exit: sell only when the daily close falls more than 4% below the 50-day moving average (close < 50DMA × 0.96) — the ONLY sell trigger; no trailing stop and no hard stop loss (User, 2026-11-19 — hold positions longer)
+  anti_stall: if no executed trade (buy or sell) on any stock in 5 trading days, buy the top 2 movers by Day % from the latest close-based $200B four-category scan (BEARISH-TO-BULLISH MOVERS), each up to 20% of book; the stall-buy overrides the SPY-regime gate (fires even when SPY is below its 200DMA); entries at market open; exits per the normal rule (User, 2026-12-10)
 risk:
   max_position_pct: 20
   min_notional: 95 (minimum purchase size per position)

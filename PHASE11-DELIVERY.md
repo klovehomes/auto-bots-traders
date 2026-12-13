@@ -113,7 +113,7 @@ existing corrupt-file behavior, loudly logged). Rolling back the
 API across this phase restarts the history — it does not corrupt
 anything else.
 
-## What Keith sees at boot
+## What User sees at boot
 
 When the migration runs (first v19 boot only), the store logs:
 

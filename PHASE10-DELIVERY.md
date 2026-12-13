@@ -1,6 +1,6 @@
 # Phase 10 (v18) — Standing landscape rules: relative height cap + 25% closer framing
 
-Two standing rules Keith set on 2026-11-06, for **all** versions of the
+Two standing rules User set on 2026-11-06, for **all** versions of the
 app — the private dashboard and the public showcase alike. Both changes
 live in the one shared landscape module
 (`app/packages/web/src/Landscape.tsx`), which the showcase entry tree
@@ -21,7 +21,7 @@ No engine, API, publisher, or gate changes. No `bots/*.md` edits.
 
 ## Change 1 — Relative height cap
 
-Keith's words: "Once the tallest building is 4x larger than the
+User's words: "Once the tallest building is 4x larger than the
 smallest it stops growing."
 
 Building heights still come from the existing formula, unchanged:
@@ -51,11 +51,11 @@ One honest note on when the cap binds: `heightForEquity` already
 clamps the equity ratio to [0.15, 4], so a rich bot over $10k bots can
 never exceed a 2.83× height spread — the cap binds when the *smallest*
 bot is well below its starting book, which is exactly the lopsided
-city Keith's rule targets. Harness numbers below show both regimes.
+city User's rule targets. Harness numbers below show both regimes.
 
 ## Change 2 — Camera ~25% closer
 
-Keith's words: "zoom in about 25 percent on all 5 buildings so they
+User's words: "zoom in about 25 percent on all 5 buildings so they
 fill more of the device or pc screen."
 
 New named constant `FRAMING_ZOOM = 1.25` in Landscape.tsx. Each frame,

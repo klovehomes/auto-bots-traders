@@ -1,6 +1,6 @@
 # Phase 5 — Dashboard mode switch (delivery)
 
-Keith's request (2026-11-04): *"Up in the upper right hand corner under
+User's request (2026-11-04): *"Up in the upper right hand corner under
 the status indicator, I would like to be able to restart the whole
 system in simulator mode, or paper trading mode or live cash account
 mode, with a drop down control."*
@@ -76,7 +76,7 @@ account mode is not enabled yet — going live is a per-bot, deliberate
 step and is not wired to this switch"*. Defense in depth, UI and API.
 
 Rationale (also encoded in comments in `api/src/mode.ts` and
-`App.tsx`): going live is per-bot and deliberate — Keith's standing
+`App.tsx`): going live is per-bot and deliberate — User's standing
 rule — and a bare dropdown flip must never be able to reach real
 money. No live order path, live keys, or live-anything was built in
 this phase. When live trading is built, this entry gets an
@@ -85,7 +85,7 @@ and the API refusal is revisited then. The engine's existing
 `MODE=connected` guardrail is untouched: still reachable via
 env/config exactly as before, still trading nothing.
 
-## What Keith sees in the UI
+## What User sees in the UI
 
 - Header, upper right, under the status badges: a **Fleet mode**
   label + dropdown showing the current desired mode.

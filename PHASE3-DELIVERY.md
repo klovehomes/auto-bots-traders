@@ -2,7 +2,7 @@
 
 Delivered 2026-11-03 as **v11** (dev branch). Scope:
 `PHASE3-VEGA-SCOPE.md` in ~/workspace/trading-bots (all six §6 decisions
-made by Keith 2026-11-03). This build is Milestones 1 + 2 — data
+made by User 2026-11-03). This build is Milestones 1 + 2 — data
 plumbing and full paper-order capability — delivered in **SHADOW
 mode**. Milestone 3 (shares ballast / 75-25 mix) is NOT in this build
 (decision D3).
@@ -94,7 +94,7 @@ broker orders. To flip him to live paper orders after the soak:
     trade paper… simulator for every bot"), stub-mode connection note.
   - `MODE=paper`, dummy keys, Alpaca unreachable from this VM —
     connection-check failure logged (VM egress proxy), BOTH runners
-    started (Trendia on Keith's 24-name universe; Vega SHADOW on the
+    started (Trendia on User's 24-name universe; Vega SHADOW on the
     30-name pool), simulator running exactly 3 bots, tick failures
     logged as will-retry, no crash. Note: Vega's first tick spends
     time in the morning earnings refresh (8 sequential Nasdaq dates,
@@ -104,7 +104,7 @@ broker orders. To flip him to live paper orders after the soak:
 - **Not verifiable from this VM**: live Alpaca options endpoints
   (contracts/snapshots) — the VM cannot reach Alpaca at all; the
   options surface is verified against the fake broker and the
-  published API shapes, and the shadow soak on Keith's Mac is the
+  published API shapes, and the shadow soak on User's Mac is the
   real-data proof. `docker compose config` could not be run (no
   Docker on this VM); the compose change copies the existing env
   pattern exactly.
@@ -123,7 +123,7 @@ broker orders. To flip him to live paper orders after the soak:
   doesn't need): his hourly screen is heavier than one 30 s tick in
   the worst case, and overlapping evaluations could double-submit.
 
-## Mac steps (Keith)
+## Mac steps (User)
 
 Same flow as v10: fetch the v11 bundle (or pull `dev`), keep your
 existing app-folder `.env` (keys + MODE=paper already in place),
@@ -132,9 +132,9 @@ SHADOW mode by default — watch his `SHADOW ·` decisions in the stream
 for 2–3 trading days, then flip `VEGA_SHADOW=false` + `docker compose
 up -d` when you're satisfied with his picks.
 
-## Amendment — 2026-11-03 (Keith): Vega's strike rule + starting books doubled
+## Amendment — 2026-11-03 (User): Vega's strike rule + starting books doubled
 
-Two changes directed by Keith after this delivery landed. The sections
+Two changes directed by User after this delivery landed. The sections
 above stand as the record of what shipped first; this note is the delta.
 
 - **Vega's entries — the limit belongs on the option, not the stock.**

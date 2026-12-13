@@ -1,8 +1,8 @@
 # v34 — Per-bot performance reports generator
 
-Keith's request (2026-11-19): *"We must add a reports generator per bot so that AI can analyze each bot's performance over a timeframe"* — with a screenshot of a broker Totals panel (Total Gains +$47,467.14 / Total Losses −$38,806.71 / Net Gain +$8,660.43 / Gain/Loss Ratio 55.02%). The reports below use that panel's exact terms and formula, computed per bot from the fleet's own event history.
+User's request (2026-11-19): *"We must add a reports generator per bot so that AI can analyze each bot's performance over a timeframe"* — with a screenshot of a broker Totals panel (Total Gains +$47,467.14 / Total Losses −$38,806.71 / Net Gain +$8,660.43 / Gain/Loss Ratio 55.02%). The reports below use that panel's exact terms and formula, computed per bot from the fleet's own event history.
 
-Built locally on v33 (Build v33, XRP). **Not pushed** — parent presents, Keith approves the push. No snapshot-sync manifest.
+Built locally on v33 (Build v33, XRP). **Not pushed** — parent presents, User approves the push. No snapshot-sync manifest.
 
 ## What you get
 
@@ -33,10 +33,10 @@ For any bot, over any timeframe, a self-describing performance report — JSON (
 
 ## Dual-app parity (deliberate difference, recorded)
 
-The Prediction Markets Assistant app (latest snapshot `~/workspace/pm-mobile-trade-stream`, Build v28) does **NOT** get this in v34. It runs only PolyCrypt9000 and keeps its own history store, so there is no five-bot reporting surface to add there yet. The generator itself is shared code (`@fleet/shared/reports.ts` pattern), so a PM port is a cherry-pick of `reports.ts` + the two endpoints into the PM app's API — deferred to a PM phase at Keith's call, not silently skipped. Fleet header reads **Build v34** after deploy; the PM header stays **Build v28** until that port lands.
+The Prediction Markets Assistant app (latest snapshot `~/workspace/pm-mobile-trade-stream`, Build v28) does **NOT** get this in v34. It runs only PolyCrypt9000 and keeps its own history store, so there is no five-bot reporting surface to add there yet. The generator itself is shared code (`@fleet/shared/reports.ts` pattern), so a PM port is a cherry-pick of `reports.ts` + the two endpoints into the PM app's API — deferred to a PM phase at User's call, not silently skipped. Fleet header reads **Build v34** after deploy; the PM header stays **Build v28** until that port lands.
 
-## Keith's steps after the push
+## User's steps after the push
 
 1. On each VM: `git pull --rebase`, then in `app/`: `docker compose up -d --build` (header will read **Build v34**).
 2. First real check: `curl localhost:8080/reports/snapback?days=7` (port per that VM's setup) — or run the CLI inside the api container against `/data/event-history.json` — and hand the JSON to the AI for analysis.
-3. Deploy is pending on both VMs; nothing here is live until Keith deploys.
+3. Deploy is pending on both VMs; nothing here is live until User deploys.

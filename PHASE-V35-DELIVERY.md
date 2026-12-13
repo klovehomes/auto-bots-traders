@@ -1,11 +1,11 @@
-# Phase v35 — Exit-rule updates for four bots (Keith, 2026-11-19)
+# Phase v35 — Exit-rule updates for four bots (User, 2026-11-19)
 
 Built from the verified v34 tree (`fleet-v34-reports`) into
 `fleet-v35-exits`. Build version bumped to **v35**
 (`app/packages/web/src/version.ts`, same mechanism as v34).
 Local commit only — **not pushed**; the parent agent pushes after review.
 
-Keith's theme for this phase: hold winners longer. Four bots' exit
+User's theme for this phase: hold winners longer. Four bots' exit
 rules changed; entries, sizing, and Risk Gate behavior are untouched
 everywhere.
 
@@ -102,7 +102,7 @@ trend filter), 20% sizing / $95 min notional, max 5 positions,
   ("out when a contract reaches 4 days from expiration").
 - Unchanged: +50% TP / −35% stop on premium (mid-based), check
   order, entries, $95-min / 6%-cap sizing.
-- **Covered call/put exception:** Keith's wording excepted covered
+- **Covered call/put exception:** User's wording excepted covered
   calls/puts from this time stop. Vega holds only long calls/puts
   and never writes covered positions (those are Wesley's), so the
   exception is structurally moot for Vega — no covered-position
@@ -120,7 +120,7 @@ trend filter), 20% sizing / $95 min notional, max 5 positions,
       premium collected (previous behavior);
     - entered **≥ 5 days ago**: buy back **only** at mid ≤ **20%**
       of premium collected — i.e. only when he is up at least 80%
-      on the trade (Keith's corrected direction, 2026-11-19).
+      on the trade (User's corrected direction, 2026-11-19).
   - The buy-back decision record states the tier, the position's
     age, and (aged tier) the 80%-capture requirement. The params
     snapshot and the boot log line state both tiers.
@@ -215,7 +215,7 @@ in both apps.
 ### One real bug found and fixed during verification
 
 The first reset-test run failed at "API boots": my initial
-trendia.md exit prose contained `(Keith, 2026-11-19: hold
+trendia.md exit prose contained `(User, 2026-11-19: hold
 positions longer)` — a colon+space inside a YAML plain scalar,
 which gray-matter/js-yaml rejects, so the loader threw and the API
 could not boot. Fixed by rewording to an em dash. The loader check
@@ -228,9 +228,9 @@ values.
 - **Vega's old 2-trading-day expiry guardrail was removed**, not
   kept alongside the new rule: DTE ≤ 4 calendar days fires at or
   before DTE ≤ 2 trading days in every case, so the guardrail was
-  unreachable dead code. Flagging it here in case Keith wants it
+  unreachable dead code. Flagging it here in case User wants it
   back as a separate belt-and-braces check.
-- **Wesley position age is calendar days** since entry (Keith's
+- **Wesley position age is calendar days** since entry (User's
   wording was "entered less than 5 days ago"); Snapback's and
   Vega's pre-existing day-count conventions were not touched.
 - **Trendia's exit stays in the daily evaluation** (the same pass

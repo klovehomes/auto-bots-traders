@@ -6,7 +6,7 @@ but including `.git`, so this commit stacks on the v35 commits.
 **Local commit only — NOT pushed.** The parent agent pushes after review.
 Header version: `BUILD_VERSION` `"v35"` → `"v36"`.
 
-## What Keith asked for
+## What User asked for
 
 The totals bar at the top of the web dashboard (`Realized profits`,
 `Realized losses`, `Net realized`, `Closed trades seen`) must show a
@@ -68,7 +68,7 @@ the app's actual seed/reseed lifecycle:
      display change. v36 as pushed keeps restart behavior identical
      to v35 — no resync happens on a restart frame, so no animation
      shows then. Adding restart reseeds is a separate change if
-     Keith wants it.
+     User wants it.
 
 **Cleared to `false`:**
 1. Initial seed: in the seed effect's success handler, after the
@@ -117,9 +117,9 @@ shimmer placeholder; the moment it clears, the real computed totals
   `@keyframes totals-sync-shimmer` + the mobile/reduced-motion rules).
   No matches in `Landscape.tsx` or `Leaderboard.tsx`.
 
-## Not verified / Keith's check after deploy
+## Not verified / User's check after deploy
 
-- **Live visual check is Keith's after deploy** — no live render is
+- **Live visual check is User's after deploy** — no live render is
   possible in the sandbox. What to look for: on dashboard load and
   after Reset All Data, the four totals values show the shimmer bar
   (labels visible, bar size unchanged) and swap to real numbers the

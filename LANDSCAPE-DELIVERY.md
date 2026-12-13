@@ -36,7 +36,7 @@ API were not changed.
 
 ### "Below the landscape: trade feed, YTD totals, leaderboard"
 - **YTD totals bar** pinned above the tabs: realized **profits (green)**,
-  realized **losses (red)** — the number Keith specifically asked to see —
+  realized **losses (red)** — the number User specifically asked to see —
   **net**, and closed-trade count. All computed live from the stream.
 - **Tabs: `Landscape | Leaderboard`** beside the scene.
 - **Collapsible Trade Stream** below the landscape (collapsed by default,

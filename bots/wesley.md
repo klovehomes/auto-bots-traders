@@ -26,7 +26,7 @@ risk:
   max_positions: 4
   assignment: accepted by design — puts are only sold on stocks Wesley is content to own
   defense: buy back a short option at 2x the premium collected, or roll it out before it gets there
-  early_exit: buy back at 50% of the premium collected when the position is under 5 days old; once a position is 5 or more days old, buy back only when up at least 80% on the trade (the option's mid at or below 20% of the premium collected) — then redeploy the cash into the next cycle (Keith, 2026-11-19)
+  early_exit: buy back at 50% of the premium collected when the position is under 5 days old; once a position is 5 or more days old, buy back only when up at least 80% on the trade (the option's mid at or below 20% of the premium collected) — then redeploy the cash into the next cycle (User, 2026-11-19)
   max_daily_loss_pct: 6
 viz:
   color: "#4ade80"

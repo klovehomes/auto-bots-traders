@@ -1,14 +1,14 @@
 # Phase v37 — Schwab integration (fleet five-bot app)
 
-Keith's decision (2026-11-20, Multi-user rewrite planning chat; build
+User's decision (2026-11-20, Multi-user rewrite planning chat; build
 authorized the same day in the app planning chat): Schwab is added as a
 feature INSIDE the fleet app — one codebase, no separate app — running
 as a separate deployment instance when live. This document records
 what was built, the design choices, the verification, and what remains
-Keith's to do on the Schwab side. **Nothing in this build has talked
+User's to do on the Schwab side. **Nothing in this build has talked
 to the real Schwab API** — every Schwab HTTP call in code goes through
 an injectable client, and all verification ran against a mocked
-Schwab server. Keith's Schwab app is not approved yet, so the first
+Schwab server. User's Schwab app is not approved yet, so the first
 live OAuth + verify can only happen through the wizard once his app
 is Ready For Use.
 
@@ -176,7 +176,7 @@ is Ready For Use.
   `https://127.0.0.1:8182`, which matches neither the Docker
   dashboard port (4173) nor the API port (8080), and 8182 is an
   HTTPS URL on the user's own machine while the app serves plain
-  HTTP locally. So the **primary path is paste-the-URL**: Keith logs
+  HTTP locally. So the **primary path is paste-the-URL**: User logs
   in at Schwab, the redirect lands on a dead 127.0.0.1:8182 page
   (expected), he copies the full address-bar URL into wizard step 5,
   and the API extracts the code and exchanges it. The
@@ -196,7 +196,7 @@ is Ready For Use.
   `mode:` for go-live), effective on engine restart like every other
   bot-file change (the v30 candidates precedent).
 - **Single Schwab account assumption**: the first account returned
-  by `accountNumbers` is the trading account (Keith's setup has one
+  by `accountNumbers` is the trading account (User's setup has one
   brokerage account for the bots). Noted in the shared module header.
 
 ## Verification (all run in the sandbox, 2026-11-20)
@@ -259,7 +259,7 @@ is Ready For Use.
   only the engine refreshes during trading; the wizard's flows are
   user-paced. Noted, not solved, in v37.
 
-## What remains Keith's
+## What remains User's
 
 1. Schwab-side setup (his steps, in wizard order): funded Schwab
    account (+ options approval at the right level if Vega/Wesley are
@@ -268,14 +268,14 @@ is Ready For Use.
    with callback `https://127.0.0.1:8182` and 120 orders/min, and wait
    for **Ready For Use** (Schwab-side: ~2 business days product
    review + a few days app approval). App Key/Secret are entered by
-   Keith directly into the wizard — never in chat.
+   User directly into the wizard — never in chat.
 2. The first live OAuth connect, verify, and test sequence can only
    happen through the wizard after Ready For Use; none of it is
    exercisable in the sandbox, and no sandbox result above should be
    read as evidence about Schwab's live responses.
-3. Going live stays per-bot and Keith's call only: assign the venue
+3. Going live stays per-bot and User's call only: assign the venue
    (+ set the bot live) in wizard step 8, then run the separate
    CONNECTED deployment instance. Deploying v37 itself is the usual
    `git pull` + `docker compose up -d --build` once pushed; the
    dashboard header will read **Build v37**. NOT pushed by this
-   build — local commits only, awaiting Keith's push call.
+   build — local commits only, awaiting User's push call.

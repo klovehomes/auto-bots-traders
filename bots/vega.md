@@ -24,7 +24,7 @@ risk:
   max_positions: 6
   stop_loss_pct: 35 (of premium paid — for options, the premium is the risk unit)
   take_profit_pct: 50 (of premium paid)
-  exit_before_expiry_days: 4 (calendar days — exit any contract when it reaches 4 days from expiration if neither target is hit; replaces the old 5-trading-day time stop, Keith 2026-11-19)
+  exit_before_expiry_days: 4 (calendar days — exit any contract when it reaches 4 days from expiration if neither target is hit; replaces the old 5-trading-day time stop, User 2026-11-19)
   max_daily_loss_pct: 3
 viz:
   color: "#f472b6"

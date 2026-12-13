@@ -7,7 +7,7 @@ over HTTPS (via `tailscale serve`) while the API is plain HTTP on
 :8080. The old fallback built an absolute
 `${protocol}//${host}:8080` URL, which on an HTTPS page is a TLS
 handshake against a plain-HTTP server — and dies. That is the live
-failure Keith saw: "Could not load bots: Failed to fetch", totals
+failure User saw: "Could not load bots: Failed to fetch", totals
 $0.00, kill switch "state unavailable". The workaround was opening
 the dashboard over the plain-HTTP Tailscale IP instead of the secure
 hostname.
@@ -18,7 +18,7 @@ proxies those calls to the API inside the Compose network.
 
 Local commit `0dd3e54` on branch `dev` (one commit ahead of
 `origin/dev`, v38 tip `b14fdd0`). **Not pushed — local commits only,
-awaiting Keith's push call.**
+awaiting User's push call.**
 
 ## What shipped (3 files, nothing else)
 
@@ -52,7 +52,7 @@ A shared `apiProxy(target)` map used by both `preview` and `server`:
   prefix as plain HTTP).
 - `preview.allowedHosts` and `server.allowedHosts` both contain
   `full-5-traderbots-app-vm.tailf473c9.ts.net` — the VM's Tailscale
-  hostname, which Keith had hand-added to the preview config on the
+  hostname, which User had hand-added to the preview config on the
   VM. v39 carries it in the repo so a rebuild doesn't lose it.
 
 ### `app/packages/web/src/App.tsx` — the relative base
@@ -193,7 +193,7 @@ v39 touches no engine code, so there is nothing to explain.)
   dashboard addresses the API; the API itself never needed to
   change (no CORS change, no TLS on the API, no Compose change).
 
-## Deploy — Keith's steps on the full-5 VM
+## Deploy — User's steps on the full-5 VM
 
 1. **`git checkout -- packages/web/vite.config.ts` FIRST** — this
    discards his hand edit to that file. The repo version now
@@ -218,7 +218,7 @@ v39 touches no engine code, so there is nothing to explain.)
 ## What remains
 
 - Push: v39 is a local commit only (`0dd3e54`, + this doc to
-  follow as a second local commit). Pushing is Keith's call, as
+  follow as a second local commit). Pushing is User's call, as
   with v38.
 - The live proof on the real VM is step 4 above — the sandbox
   verified the proxy against a stub API, not against the real

@@ -55,16 +55,16 @@ Editing a bot = editing its `.md` file. The engine watches the folder and
 hot-reloads params (risk changes apply immediately; strategy changes apply on
 the bot's next evaluation cycle).
 
-## Kill switch and emergency controls (Keith, 2026-11-01)
+## Kill switch and emergency controls (User, 2026-11-01)
 
 A kill switch existed in the original design (Risk Gate + bot-control MCP);
-Keith sharpened the required scope on 2026-11-01:
+User sharpened the required scope on 2026-11-01:
 
 - **Two scopes:** every control exists **per individual bot** and
   **team-wide (all bots at once)**.
 - **Kill (halt):** immediately stops that bot (or all bots) from trading —
   no new evaluations or orders, pending/open orders for the affected bot(s)
-  are cancelled, and the halt **persists across restarts** until Keith
+  are cancelled, and the halt **persists across restarts** until User
   deliberately re-enables the bot. Existing positions are left open.
 - **Kill + liquidate:** the same halt and cancellation, **plus** closing the
   affected positions — only the positions tracked to that bot for a per-bot
@@ -81,7 +81,7 @@ Keith sharpened the required scope on 2026-11-01:
 
 ## Languages and libraries
 
-**Core engine — TypeScript on Node.js** (decided by Keith 2026-10-30: his
+**Core engine — TypeScript on Node.js** (decided by User 2026-10-30: his
 TypeScript experience and debugging comfort, and one language across
 engine, API, and frontend — so the Decision/Trade event types are shared
 code between the engine and the landscape, never two definitions that can
@@ -113,7 +113,7 @@ with a simulated broker (fills at next-bar open + a slippage assumption),
 writing results to the same decisions/trades schema — so backtest, paper,
 and live logs are directly comparable at the quarterly review. Covers the
 stock bots and PolyCrypt9000's crypto sleeve. Vega and Wesley skip
-backtesting by Keith's call (historical options data is the bottleneck in
+backtesting by User's call (historical options data is the bottleneck in
 any language); they prove out in paper trading instead.
 
 **Landscape frontend — TypeScript, same monorepo as the engine**
@@ -225,7 +225,7 @@ bot.
 
 **YTD totals bar.** Pinned above the feed: a running total of **all bots'
 realized losses YTD in red**, total realized profits YTD in green beside it,
-and the net. (Keith asked for the losses total specifically — it sits next
+and the net. (User asked for the losses total specifically — it sits next
 to its green counterpart so the number is honest at a glance.)
 
 **Leaderboard tab.** Tabs beside the landscape: `Landscape | Leaderboard`.
@@ -265,10 +265,10 @@ decision highlights the trades it produced.
 
 ## Equal starting allocation
 
-Every bot — Keith's five and any approved outsider bot — starts with the
+Every bot — User's five and any approved outsider bot — starts with the
 **same dollar amount**: one system config value, `starting_allocation_usd`
 (decided 2026-10-30: **$5,000 per bot in paper mode, $500 per bot when a bot
-goes live**; the paper allocation was **doubled to $10,000 per bot by Keith
+goes live**; the paper allocation was **doubled to $10,000 per bot by User
 on 2026-11-03**). The engine keeps a
 virtual sub-ledger per bot inside the single Alpaca paper account and
 enforces each bot's budget independently, so "same start" is real, not
@@ -279,7 +279,7 @@ allocation amount is changed later for new bots.
 cleanly, but shares and contracts don't subdivide. At $500 live, Vega's 6%
 premium cap is $30 — less than a single options contract on most of its
 names — and one cash-secured put for Wesley ties up strike × 100 ($500
-minimum at his $5 floor, his entire account). Keith's fix for Wesley
+minimum at his $5 floor, his entire account). User's fix for Wesley
 (2026-10-30): his per-position cap is 100% — he may go all-in on a single
 100-share block, since the wheel can't be subdivided. So $500-live results will not
 mirror $5k-paper results for the options bots: fewer, more concentrated
@@ -291,7 +291,7 @@ micro-size Polymarket orders work at any size.
 
 ## Bot submissions (outsiders)
 
-Anyone can submit a bot; only Keith can let one in.
+Anyone can submit a bot; only User can let one in.
 
 1. **Submit:** a web form — upload a `.md` file (or paste it), plus
    submitter name/contact and a one-line pitch.
@@ -299,7 +299,7 @@ Anyone can submit a bot; only Keith can let one in.
    house bots; risk params must sit *within system caps* (a submission can't
    grant itself a bigger position limit than the house allows); the strategy
    field must name one of the built-in strategy plugins.
-3. **Keith's approval queue:** an admin view showing the parsed philosophy,
+3. **User's approval queue:** an admin view showing the parsed philosophy,
    params, and check results. Approve or reject with one click.
 4. **On approval:** the file lands in `bots/approved/`, the engine hot-loads
    it with the standard starting allocation and a default avatar the
@@ -310,10 +310,10 @@ Anyone can submit a bot; only Keith can let one in.
 Safety model, non-negotiable: **a submission is data, never code.** The
 `.md` can express philosophy + parameters for existing strategy types only —
 no arbitrary code execution from uploads, ever. Submitted bots run paper
-only, under the same Risk Gate, and Keith can pause or evict any bot from
+only, under the same Risk Gate, and User can pause or evict any bot from
 the admin view.
 
-## Run modes (Keith, 2026-10-31)
+## Run modes (User, 2026-10-31)
 
 Three modes, permanent — including in the production build:
 
@@ -326,7 +326,7 @@ A team-wide `MODE` setting is the ceiling. A bot file's own `mode`
 field can hold that bot *below* the ceiling (team on `paper`, one bot
 still in `sim`) but never above it — a bot trades `connected` only when
 the team mode is `connected` AND its own file says so. Going connected
-stays per-bot and Keith's call only.
+stays per-bot and User's call only.
 
 *Implemented in the scaffold 2026-10-31:* the `MODE` env switch exists
 now — `sim` runs the built-in simulator, `paper` runs the Alpaca paper
@@ -346,14 +346,14 @@ Docker Compose, one command (`docker compose up`), four services:
   Tailscale traffic, automatic security updates, non-root deploy user.
 - **Deployment:** git repo → `git pull` on the box →
   `docker compose up -d --build`. The repo exists as of 2026-11-01:
-  **github.com/klovehomes/auto-bots-traders** — Keith pushed it public,
+  **github.com/klovehomes/auto-bots-traders** — User pushed it public,
   then had it made private the same night (2026-11-01), matching the
   plan's original assumption.
   Containers restart automatically
   (`restart: unless-stopped`). Secrets (Alpaca/Polymarket keys) live in a
   locked-down `.env` on the box (or Vault), never in git.
 - **Access:** the landscape + API sit behind **Tailscale** — reachable
-  only from Keith's own devices. The dashboard carries a kill switch, so
+  only from User's own devices. The dashboard carries a kill switch, so
   it is never exposed on a public URL in v1. A public domain + login can
   come later if he ever wants to share the landscape.
 - **Backups:** nightly snapshot of the DB volume + the `bots/` folder.
@@ -382,11 +382,11 @@ Docker Compose, one command (`docker compose up`), four services:
   exit against live prices, and honors the kill switch (halt cancels her
   open orders; kill+liquidate closes her positions and reports).
   Verified against a fake-broker harness (11 checks) + native no-key and
-  bad-key runs; the first live-paper session runs on Keith's account.
+  bad-key runs; the first live-paper session runs on User's account.
 - **Phase 1.5 — Backtester:** bar-replay harness over cached historical
   bars running the same strategy code, so Trendia, Snapback, and
   PolyCrypt9000's crypto sleeve get validated before and during paper
-  trading. (Options bots skip backtesting by Keith's call — they prove
+  trading. (Options bots skip backtesting by User's call — they prove
   out in paper.)
 - **Phase 2 — Landscape MVP (week 2):** bots appear as avatar discs; open/close
   flashes wired to Trendia's real paper events; HUD with equity + feed.
@@ -401,7 +401,7 @@ Docker Compose, one command (`docker compose up`), four services:
   bot-control MCP server, end-of-day summary. **Live-money gate: your call,
   per bot, only after paper results you like.**
 - **Phase 6 — Community layer:** leaderboard tab + YTD totals, collapsible
-  trade stream polish, public bot submissions with Keith's approval queue,
+  trade stream polish, public bot submissions with User's approval queue,
   per-bot avatar customization.
 
 ## Quarterly bot review (every 90 days)
@@ -413,7 +413,7 @@ PnL ($ and %), win rate, trade count, max drawdown, decision-log highlights
 (decisions vs. vetoes, top veto reasons), and params now vs. at period start
 (from decision-log snapshots), ending with concrete tuning proposals. It
 opens a discussion; it never changes a parameter on its own — tuning edits
-happen only with Keith's approval in chat. Until the team is built and
+happen only with User's approval in chat. Until the team is built and
 trading, the run reports build status instead of performance numbers.
 
 ## Broker platform research (2026-10-29)
@@ -436,7 +436,7 @@ development. If futures or index options are ever added, they get a
 tastytrade adapter at that point; Vega's and Wesley's equity options run
 fine on Alpaca, so no change to the current plan.
 
-## Decisions for Keith
+## Decisions for User
 
 1. **Run location — DECIDED (2026-10-31): VPS.** A small always-on Ubuntu
    box (PolyCrypt9000 runs 24/7); dev uses the identical Docker Compose
@@ -449,18 +449,18 @@ fine on Alpaca, so no change to the current plan.
    ccxt/Kraken from the start?
 4. **Landscape style:** avatar discs over a valley (as specced) or a
    different scene — orbital station, city grid, aquarium? Easy to reskin.
-   Keith (2026-10-30) expects to tweak the visuals and UI later — treat
+   User (2026-10-30) expects to tweak the visuals and UI later — treat
    the current spec as a starting point, not a final design; don't
    gold-plate the first cut.
 5. **Starting allocation per bot — DECIDED (2026-10-30):** $5,000 per bot
    in paper mode; $500 per bot when a bot goes live. One config value per
-   phase; every bot gets exactly the same. **UPDATED (Keith, 2026-11-03):**
+   phase; every bot gets exactly the same. **UPDATED (User, 2026-11-03):**
    the paper starting book is doubled to **$10,000 per bot** (percentages
    unchanged; the runners re-seed untouched books at boot and leave
    touched books at their original start).
 6. **Submissions:** open to the public at launch, or invite-only until the
    system has a track record?
-7. **Engine language — DECIDED (2026-10-30): TypeScript.** Keith's call:
+7. **Engine language — DECIDED (2026-10-30): TypeScript.** User's call:
    his TS experience and debugging comfort win. Backtesting is covered by
    the in-house TS replay backtester over the same strategy code plus the
    `trading-signals` library, and he is not concerned about backtesting

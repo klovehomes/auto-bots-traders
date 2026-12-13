@@ -1,6 +1,6 @@
 # Kill Switch — Delivery Notes
 
-Delivered 2026-11-01. The control layer Keith specified in PLAN.md
+Delivered 2026-11-01. The control layer User specified in PLAN.md
 ("Kill switch and emergency controls"): per-bot and team-wide **KILL**,
 **KILL + LIQUIDATE**, and **RESUME**, driven by one API-owned Risk Gate
 state. Until this build the app was display-only; these are the first
@@ -127,7 +127,7 @@ stop yet.
   HALTED"), **⛔ Kill all**, **⛔ Kill + liquidate all**, and
   **▶ Resume all** whenever anything is halted. A red **halt banner**
   appears above it while any halt is in force.
-- **Arm switch (v9, Keith's safety interlock):** the kill bar
+- **Arm switch (v9, User's safety interlock):** the kill bar
   carries a toggle that is **disarmed by default** — while disarmed,
   every Kill / Kill + liquidate button (bar and per-bot dialog) is
   disabled. Flip it to arm (the bar highlights red), fire one kill

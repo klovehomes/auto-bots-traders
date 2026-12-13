@@ -2,7 +2,7 @@
 
 Delivered 2026-11-01. The trader-bot Landscape (`app/packages/web/src/Landscape.tsx`)
 was rebuilt from floating avatar discs over pads into a **futuristic dystopian
-city**, following Keith's guide image (`1000018798_4_7hrd.png` — purple-blue
+city**, following User's guide image (`1000018798_4_7hrd.png` — purple-blue
 dusk haze, angular towers, neon, flying vehicles). Everything outside the 3D
 scene (totals bar, tabs, trade stream, leaderboard, avatar defaults + picker)
 is unchanged and keeps working exactly as before. No changes to bot `.md`
@@ -107,9 +107,9 @@ seeded canvas window textures, so the city looks identical on every load.
 
 ---
 
-## v2 addendum — Keith's corrections (2026-11-01, package v6)
+## v2 addendum — User's corrections (2026-11-01, package v6)
 
-The v5 reveal put a dome on every building; that was a misread of Keith's
+The v5 reveal put a dome on every building; that was a misread of User's
 description. This round corrects the skyline:
 
 - **One dome only — at the center.** The domes are gone from all five
@@ -138,7 +138,7 @@ description. This round corrects the skyline:
   shaft's front face; the balance^0.75 height rule, smooth lerp,
   clamps, and `?demoheights=1` are unchanged, and the whole stepped
   silhouette grows/shrinks as one.
-- **Snapback ↔ Vega default avatars swapped** (Keith's direction): in
+- **Snapback ↔ Vega default avatars swapped** (User's direction): in
   `avatars.tsx`, codename `snapback` now defaults to `/avatars/vega.webp`
   and `vega` to `/avatars/snapback.webp`. Files were not renamed and the
   picker library is unchanged (its portrait entries follow the files);

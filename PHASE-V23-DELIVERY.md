@@ -1,6 +1,6 @@
 # Phase v23 — Fix: Alpaca option contract lookup endpoint
 
-Keith's report (2026-11-11, with screenshot): Vega's Decisions tab
+User's report (2026-11-11, with screenshot): Vega's Decisions tab
 fills with real PAPER entry signals, but every one ends
 `Contract pick: NO TRADE — chain fetch failed for X: option contracts
 for X: HTTP 404 — {"message":"Not Found"}` (SMCI, NET, RBLX, SNAP).
@@ -12,7 +12,7 @@ contract lookup behind them was broken.
 still wins).
 
 Local commit on `dev`, on top of v22 (`7c9a854`). **Not pushed** —
-parent reviews and asks Keith first.
+parent reviews and asks User first.
 
 ---
 
@@ -118,7 +118,7 @@ Full battery, all green:
 | reset v22 | 21/21 |
 | boot smoke v21 | 11/11 |
 
-## What remains Keith-side
+## What remains User-side
 
 The sandbox cannot reach Alpaca, so — same as v21 — the first
 live-paper confirmation happens on the Mac after deploy:
@@ -133,7 +133,7 @@ live-paper confirmation happens on the Mac after deploy:
 - Wesley's next scan likewise should find contracts instead of
   failing the fetch.
 
-## Keith's steps (after the push is approved)
+## User's steps (after the push is approved)
 
 1. On the Mac, in the clone: `git pull --rebase`
 2. In `app/`: `docker compose up -d --build`
