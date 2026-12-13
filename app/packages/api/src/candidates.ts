@@ -227,6 +227,67 @@ function requireKeys(keys: AlpacaKeys): void {
 }
 
 /**
+ * How long an Alpaca lookup may hang before it fails with the same
+ * clear unreachable message instead of spinning (v42).
+ */
+export const ALPACA_LOOKUP_TIMEOUT_MS = 8_000;
+
+/**
+ * Map a network-level fetch failure (DNS, refused/reset connection,
+ * timeout — anything where no HTTP response ever arrived) to the
+ * clean 502 the route promises, instead of letting Node's bare
+ * "fetch failed" TypeError escape as Fastify's opaque 500
+ * "Internal Server Error" (the 2026-12-12 AMZN search failure: the
+ * api container's network had gone stale). The underlying cause code
+ * (ENOTFOUND, ECONNRESET, ...) rides along when present; keys never
+ * appear in the message.
+ */
+function alpacaUnreachable(err: unknown): CandidateError {
+  const cause = (err as { cause?: { code?: unknown } } | null)?.cause;
+  const name = (err as { name?: unknown } | null)?.name;
+  const code =
+    typeof cause?.code === "string"
+      ? cause.code
+      : name === "TimeoutError" || name === "AbortError"
+        ? "timeout"
+        : null;
+  return new CandidateError(
+    502,
+    `couldn't reach Alpaca from the API container (network/DNS)` +
+      `${code ? ` [${code}]` : ""} — try restarting the api container`,
+  );
+}
+
+/**
+ * One Alpaca GET with the v42 timeout + unreachable mapping. HTTP
+ * error statuses still return normally — callers map those to their
+ * own 502/404 handling, unchanged.
+ */
+async function alpacaFetch(
+  url: URL,
+  keys: AlpacaKeys,
+  fetchImpl: FetchFn,
+): Promise<Response> {
+  try {
+    return await fetchImpl(url, {
+      headers: alpacaHeaders(keys),
+      signal: AbortSignal.timeout(ALPACA_LOOKUP_TIMEOUT_MS),
+    });
+  } catch (err) {
+    throw alpacaUnreachable(err);
+  }
+}
+
+/** Parse an Alpaca JSON body; a garbled/truncated body is a 502 too. */
+async function alpacaJson<T>(res: Response): Promise<T> {
+  try {
+    return (await res.json()) as T;
+  } catch (err) {
+    throw alpacaUnreachable(err);
+  }
+}
+
+/**
  * Search active US equities by ticker or company name. Returns at most
  * 8, exact/prefix matches first. Throws CandidateError(502) when the
  * Alpaca call itself fails.
@@ -245,19 +306,21 @@ export async function searchAssets(
   url.searchParams.set("status", "active");
   url.searchParams.set("asset_class", "us_equity");
   url.searchParams.set("search", q);
-  const res = await fetchImpl(url, { headers: alpacaHeaders(keys) });
+  const res = await alpacaFetch(url, keys, fetchImpl);
   if (!res.ok) {
     throw new CandidateError(
       502,
       `Alpaca asset search failed: HTTP ${res.status}`,
     );
   }
-  const body = (await res.json()) as {
-    symbol?: unknown;
-    name?: unknown;
-    exchange?: unknown;
-    tradable?: unknown;
-  }[];
+  const body = await alpacaJson<
+    {
+      symbol?: unknown;
+      name?: unknown;
+      exchange?: unknown;
+      tradable?: unknown;
+    }[]
+  >(res);
   const upper = q.toUpperCase();
   const out: SymbolResult[] = [];
   for (const a of Array.isArray(body) ? body : []) {
@@ -280,6 +343,8 @@ export async function searchAssets(
 /**
  * Exact asset lookup for POST validation: the symbol must exist as an
  * active, tradable US equity. Returns null when Alpaca 404s it.
+ * Throws CandidateError(502) when Alpaca is unreachable (v42) or
+ * answers with a non-404 HTTP error.
  */
 export async function fetchAsset(
   symbol: string,
@@ -290,7 +355,7 @@ export async function fetchAsset(
   const url = new URL(
     `${alpacaHost()}/v2/assets/${encodeURIComponent(symbol)}`,
   );
-  const res = await fetchImpl(url, { headers: alpacaHeaders(keys) });
+  const res = await alpacaFetch(url, keys, fetchImpl);
   if (res.status === 404) return null;
   if (!res.ok) {
     throw new CandidateError(
@@ -298,14 +363,14 @@ export async function fetchAsset(
       `Alpaca asset lookup failed: HTTP ${res.status}`,
     );
   }
-  const a = (await res.json()) as {
+  const a = await alpacaJson<{
     symbol?: unknown;
     name?: unknown;
     exchange?: unknown;
     status?: unknown;
     tradable?: unknown;
     asset_class?: unknown;
-  };
+  }>(res);
   if (typeof a.symbol !== "string" || typeof a.name !== "string") return null;
   if (a.status !== undefined && a.status !== "active") return null;
   if (a.tradable === false) return null;

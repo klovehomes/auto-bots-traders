@@ -35,6 +35,7 @@ import {
 import { ModeStore } from "./mode.js";
 import { WeatherStore } from "./weather.js";
 import { EventHistoryStore } from "./history.js";
+import { PollQuietLogController } from "./request-logging.js";
 
 const PORT = Number(process.env.API_PORT ?? 8080);
 const INTERNAL_EVENT_TOKEN = process.env.INTERNAL_EVENT_TOKEN ?? "dev-token";
@@ -130,7 +131,13 @@ function parseReportParams(q: Record<string, string | undefined>):
 }
 
 async function main(): Promise<void> {
-  const app = Fastify({ logger: true });
+  // v42: PollQuietLogController silences the engine's once-a-second
+  // successful /internal/control poll in the request log, so real
+  // errors stay visible in `docker compose logs api`.
+  const app = Fastify({
+    logger: true,
+    logController: new PollQuietLogController(),
+  });
 
   await app.register(cors, { origin: UI_URL ? [UI_URL] : true });
   if (UI_URL) app.log.info(`CORS allowlist: ${UI_URL} (UI_URL)`);
