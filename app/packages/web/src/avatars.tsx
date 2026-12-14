@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { BotConfig } from "@fleet/shared/types";
 
 /**
@@ -112,6 +112,36 @@ export const AVATAR_CHOICE_EVENT = "fleet-avatar-choice";
 const choiceKey = (codename: string): string =>
   `fleet-avatar-${codename.toLowerCase()}`;
 
+/** Choice id for a user-uploaded photo (stored as a data URL, below). */
+export const CUSTOM_AVATAR_ID = "custom";
+
+const customKey = (codename: string): string =>
+  `fleet-avatar-custom-${codename.toLowerCase()}`;
+
+/** The uploaded photo for a bot as a data URL, or null if none. */
+export function getCustomAvatar(
+  codename: string | undefined | null,
+): string | null {
+  if (!codename) return null;
+  try {
+    const value = window.localStorage.getItem(customKey(codename));
+    return value && value.startsWith("data:image/") ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Store an uploaded photo for a bot, select it, and notify the UI. */
+export function setCustomAvatar(codename: string, dataUrl: string): void {
+  try {
+    window.localStorage.setItem(customKey(codename), dataUrl);
+  } catch {
+    // Storage full/unavailable — the choice event below still applies
+    // for this page session via resolveAvatarUrl's fallback read.
+  }
+  setAvatarChoice(codename, CUSTOM_AVATAR_ID);
+}
+
 /** The stored picker choice for a bot, or null for "use the default". */
 export function getAvatarChoiceId(
   codename: string | undefined | null,
@@ -119,6 +149,9 @@ export function getAvatarChoiceId(
   if (!codename) return null;
   try {
     const value = window.localStorage.getItem(choiceKey(codename));
+    if (value === CUSTOM_AVATAR_ID) {
+      return getCustomAvatar(codename) ? CUSTOM_AVATAR_ID : null;
+    }
     return value && AVATAR_BY_ID.has(value) ? value : null;
   } catch {
     return null;
@@ -170,7 +203,10 @@ export function resolveAvatarUrl(
   codename: string | undefined | null,
   choiceId: string | null,
 ): string | null {
-  if (choiceId) {
+  if (choiceId === CUSTOM_AVATAR_ID) {
+    const custom = getCustomAvatar(codename);
+    if (custom) return custom;
+  } else if (choiceId) {
     const entry = AVATAR_BY_ID.get(choiceId);
     if (entry) return entry.src;
   }
@@ -262,10 +298,66 @@ interface AvatarPickerProps {
  * (every surface re-renders from the stored choice); "Reset to default"
  * clears the pick back to the bot's portrait.
  */
+/**
+ * Turn an uploaded image file into a square avatar data URL:
+ * center-crop to a square, downscale to 256×256 (plenty for every
+ * surface, small enough for localStorage), encode as WebP with a
+ * JPEG fallback for browsers without WebP canvas encoding.
+ */
+async function fileToAvatarDataUrl(file: File): Promise<string> {
+  const bitmap = await createImageBitmap(file);
+  try {
+    const side = Math.min(bitmap.width, bitmap.height);
+    const size = 256;
+    const canvas = document.createElement("canvas");
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("canvas unavailable");
+    ctx.drawImage(
+      bitmap,
+      (bitmap.width - side) / 2,
+      (bitmap.height - side) / 2,
+      side,
+      side,
+      0,
+      0,
+      size,
+      size,
+    );
+    const webp = canvas.toDataURL("image/webp", 0.85);
+    return webp.startsWith("data:image/webp")
+      ? webp
+      : canvas.toDataURL("image/jpeg", 0.85);
+  } finally {
+    bitmap.close();
+  }
+}
+
 export function AvatarPicker({ bot, onClose }: AvatarPickerProps) {
   const choiceId = useAvatarChoiceId(bot.codename);
   const currentSrc = resolveAvatarUrl(bot.codename, choiceId);
+  const customSrc = getCustomAvatar(bot.codename);
   const groups: AvatarGroup[] = ["Portraits", "Robot set"];
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+
+  const onFileChosen = async (
+    event: React.ChangeEvent<HTMLInputElement>,
+  ): Promise<void> => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    try {
+      const dataUrl = await fileToAvatarDataUrl(file);
+      setCustomAvatar(bot.codename, dataUrl);
+      onClose();
+    } catch {
+      setUploadError(
+        "That file could not be read as an image — try a JPG or PNG.",
+      );
+    }
+  };
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
@@ -280,6 +372,42 @@ export function AvatarPicker({ bot, onClose }: AvatarPickerProps) {
           <button className="modal-close" onClick={onClose}>
             ✕
           </button>
+        </div>
+        <div>
+          <h4 className="picker-group">Your photo</h4>
+          <div className="picker-grid">
+            {customSrc && (
+              <button
+                type="button"
+                className={`picker-item${choiceId === CUSTOM_AVATAR_ID ? " selected" : ""}`}
+                onClick={() => {
+                  setAvatarChoice(bot.codename, CUSTOM_AVATAR_ID);
+                  onClose();
+                }}
+                title="Your uploaded photo"
+              >
+                <img src={customSrc} alt="" />
+                <span>Uploaded</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="picker-item"
+              onClick={() => fileInputRef.current?.click()}
+              title="Upload your own photo"
+            >
+              <span className="picker-upload-plus">＋</span>
+              <span>Upload photo</span>
+            </button>
+          </div>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            hidden
+            onChange={(e) => void onFileChosen(e)}
+          />
+          {uploadError && <p className="hint">{uploadError}</p>}
         </div>
         {groups.map((group) => (
           <div key={group}>
