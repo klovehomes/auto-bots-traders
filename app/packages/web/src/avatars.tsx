@@ -115,6 +115,9 @@ const choiceKey = (codename: string): string =>
 /** Choice id for a user-uploaded photo (stored as a data URL, below). */
 export const CUSTOM_AVATAR_ID = "custom";
 
+/** Choice id for "no avatar" — the bot renders as its letter disc. */
+export const NONE_AVATAR_ID = "none";
+
 const customKey = (codename: string): string =>
   `fleet-avatar-custom-${codename.toLowerCase()}`;
 
@@ -142,6 +145,26 @@ export function setCustomAvatar(codename: string, dataUrl: string): void {
   setAvatarChoice(codename, CUSTOM_AVATAR_ID);
 }
 
+/**
+ * Delete a bot's uploaded photo from the picker and the app. If it was
+ * the selected avatar, the bot falls back to its default portrait.
+ */
+export function removeCustomAvatar(codename: string): void {
+  const wasSelected = getAvatarChoiceId(codename) === CUSTOM_AVATAR_ID;
+  try {
+    window.localStorage.removeItem(customKey(codename));
+  } catch {
+    // Storage unavailable — nothing persisted to remove.
+  }
+  if (wasSelected) {
+    setAvatarChoice(codename, null);
+  } else {
+    window.dispatchEvent(
+      new CustomEvent(AVATAR_CHOICE_EVENT, { detail: { codename } }),
+    );
+  }
+}
+
 /** The stored picker choice for a bot, or null for "use the default". */
 export function getAvatarChoiceId(
   codename: string | undefined | null,
@@ -149,6 +172,7 @@ export function getAvatarChoiceId(
   if (!codename) return null;
   try {
     const value = window.localStorage.getItem(choiceKey(codename));
+    if (value === NONE_AVATAR_ID) return NONE_AVATAR_ID;
     if (value === CUSTOM_AVATAR_ID) {
       return getCustomAvatar(codename) ? CUSTOM_AVATAR_ID : null;
     }
@@ -203,6 +227,7 @@ export function resolveAvatarUrl(
   codename: string | undefined | null,
   choiceId: string | null,
 ): string | null {
+  if (choiceId === NONE_AVATAR_ID) return null;
   if (choiceId === CUSTOM_AVATAR_ID) {
     const custom = getCustomAvatar(codename);
     if (custom) return custom;
@@ -341,6 +366,9 @@ export function AvatarPicker({ bot, onClose }: AvatarPickerProps) {
   const groups: AvatarGroup[] = ["Portraits", "Robot set"];
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  // Bumped after removing the uploaded photo so the picker re-reads
+  // localStorage even when the removed photo was not the selection.
+  const [, setRefresh] = useState(0);
 
   const onFileChosen = async (
     event: React.ChangeEvent<HTMLInputElement>,
@@ -377,19 +405,50 @@ export function AvatarPicker({ bot, onClose }: AvatarPickerProps) {
           <h4 className="picker-group">Your photo</h4>
           <div className="picker-grid">
             {customSrc && (
-              <button
-                type="button"
-                className={`picker-item${choiceId === CUSTOM_AVATAR_ID ? " selected" : ""}`}
-                onClick={() => {
-                  setAvatarChoice(bot.codename, CUSTOM_AVATAR_ID);
-                  onClose();
-                }}
-                title="Your uploaded photo"
-              >
-                <img src={customSrc} alt="" />
-                <span>Uploaded</span>
-              </button>
+              <span className="picker-item-wrap">
+                <button
+                  type="button"
+                  className={`picker-item${choiceId === CUSTOM_AVATAR_ID ? " selected" : ""}`}
+                  onClick={() => {
+                    setAvatarChoice(bot.codename, CUSTOM_AVATAR_ID);
+                    onClose();
+                  }}
+                  title="Your uploaded photo"
+                >
+                  <img src={customSrc} alt="" />
+                  <span>Uploaded</span>
+                </button>
+                <button
+                  type="button"
+                  className="picker-remove"
+                  onClick={() => {
+                    removeCustomAvatar(bot.codename);
+                    setRefresh((n) => n + 1);
+                  }}
+                  title="Remove uploaded photo"
+                  aria-label="Remove uploaded photo"
+                >
+                  ✕
+                </button>
+              </span>
             )}
+            <button
+              type="button"
+              className={`picker-item${choiceId === NONE_AVATAR_ID ? " selected" : ""}`}
+              onClick={() => {
+                setAvatarChoice(bot.codename, NONE_AVATAR_ID);
+                onClose();
+              }}
+              title="No avatar — letter disc only"
+            >
+              <span
+                className="picker-none-disc"
+                style={{ backgroundColor: bot.viz.color }}
+              >
+                {bot.name.charAt(0)}
+              </span>
+              <span>No avatar</span>
+            </button>
             <button
               type="button"
               className="picker-item"
