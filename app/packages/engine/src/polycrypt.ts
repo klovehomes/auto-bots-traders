@@ -6,7 +6,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname } from "node:path";
-import type { BotConfig, FleetEvent } from "@fleet/shared";
+import { readBotParams, type BotConfig, type FleetEvent } from "@fleet/shared";
 import type { AlpacaClientLike, AlpacaOrder } from "./alpaca.js";
 import type { KalshiClientLike, KalshiMarket } from "./kalshi.js";
 import type { PaperControl } from "./paper.js";
@@ -220,9 +220,14 @@ export function brokerCryptoSymbol(pair: string): string {
  * the header: 3-point edge vs the last-traded anchor, 24h+ to close,
  * spread ≤ 15 points, volume ≥ 100, two-sided quotes required.
  */
+export interface ScanEdgesOpts {
+  edgeMinPoints?: number;
+}
+
 export function scanKalshiEdges(
   markets: KalshiMarket[],
   now: Date,
+  opts: ScanEdgesOpts = {},
 ): {
   market: KalshiMarket;
   side: "yes" | "no";
@@ -246,13 +251,13 @@ export function scanKalshiEdges(
     const anchor = m.lastPrice;
     if (m.yesAsk > 0 && m.yesBid > 0 && m.yesAsk - m.yesBid <= PREDICTION_MAX_SPREAD) {
       const edge = anchor - m.yesAsk;
-      if (edge >= EDGE_MIN_POINTS / 100) {
+      if (edge >= (opts.edgeMinPoints ?? EDGE_MIN_POINTS) / 100) {
         out.push({ market: m, side: "yes", price: m.yesAsk, anchor, edge });
       }
     }
     if (m.noAsk > 0 && m.noBid > 0 && m.noAsk - m.noBid <= PREDICTION_MAX_SPREAD) {
       const edge = 1 - anchor - m.noAsk;
-      if (edge >= EDGE_MIN_POINTS / 100) {
+      if (edge >= (opts.edgeMinPoints ?? EDGE_MIN_POINTS) / 100) {
         out.push({ market: m, side: "no", price: m.noAsk, anchor, edge });
       }
     }
@@ -261,19 +266,30 @@ export function scanKalshiEdges(
 }
 
 /** Quarter-Kelly (halved) contract count under the hard caps. */
+export interface KalshiSizeOpts {
+  kellyFraction?: number;
+  kellyHaircut?: number;
+  maxPositionPct?: number;
+  exposureCapPct?: number;
+}
+
 export function kalshiOrderSize(
   edge: number,
   price: number,
   sleeveEquity: number,
   bookEquity: number,
+  opts: KalshiSizeOpts = {},
 ): number {
   if (price <= 0 || price >= 1 || edge <= 0) return 0;
   const kelly = edge / (1 - price);
-  const fraction = KELLY_FRACTION * KELLY_CALIBRATION_HAIRCUT * kelly;
+  const fraction =
+    (opts.kellyFraction ?? KELLY_FRACTION) *
+    (opts.kellyHaircut ?? KELLY_CALIBRATION_HAIRCUT) *
+    kelly;
   const kellyDollars = fraction * sleeveEquity;
   const capDollars = Math.min(
-    (PREDICTION_MAX_POSITION_PCT / 100) * bookEquity,
-    (PREDICTION_MAX_MARKET_PCT / 100) * bookEquity,
+    ((opts.maxPositionPct ?? PREDICTION_MAX_POSITION_PCT) / 100) * bookEquity,
+    ((opts.exposureCapPct ?? PREDICTION_MAX_MARKET_PCT) / 100) * bookEquity,
   );
   return Math.floor(Math.min(kellyDollars, capDollars) / price);
 }
@@ -286,20 +302,36 @@ export function kalshiOrderSize(
  * book is tight (spread ≤ 3 points) and volume is high (≥ 500
  * contracts). Highest volume first — there is no edge to rank by.
  */
+export interface ScanCarryOpts {
+  carryPriceMin?: number;
+  carryPriceMax?: number;
+  carryMaxDaysToClose?: number;
+  carryMaxSpread?: number;
+  carryMinVolume?: number;
+}
+
 export function scanKalshiCarry(
   markets: KalshiMarket[],
   now: Date,
+  opts: ScanCarryOpts = {},
 ): { market: KalshiMarket; price: number }[] {
   const out: { market: KalshiMarket; price: number }[] = [];
   const earliest = now.getTime() + 24 * 3_600_000;
-  const latest = now.getTime() + CARRY_MAX_DAYS_TO_CLOSE * 24 * 3_600_000;
+  const latest =
+    now.getTime() +
+    (opts.carryMaxDaysToClose ?? CARRY_MAX_DAYS_TO_CLOSE) * 24 * 3_600_000;
   for (const m of markets) {
     const closeMs = Date.parse(m.closeTime);
     if (!Number.isFinite(closeMs) || closeMs < earliest || closeMs > latest) continue;
-    if (m.volume < CARRY_MIN_VOLUME) continue;
+    if (m.volume < (opts.carryMinVolume ?? CARRY_MIN_VOLUME)) continue;
     if (m.yesAsk <= 0 || m.yesBid <= 0) continue;
-    if (m.yesAsk - m.yesBid > CARRY_MAX_SPREAD) continue;
-    if (m.yesAsk < CARRY_PRICE_MIN || m.yesAsk > CARRY_PRICE_MAX) continue;
+    if (m.yesAsk - m.yesBid > (opts.carryMaxSpread ?? CARRY_MAX_SPREAD)) continue;
+    if (
+      m.yesAsk < (opts.carryPriceMin ?? CARRY_PRICE_MIN) ||
+      m.yesAsk > (opts.carryPriceMax ?? CARRY_PRICE_MAX)
+    ) {
+      continue;
+    }
     out.push({ market: m, price: m.yesAsk });
   }
   return out.sort((a, b) => b.market.volume - a.market.volume);
@@ -312,9 +344,13 @@ export function scanKalshiCarry(
  * fraction applied. One position per market, so the 5%-per-market
  * cap sits above this by construction.
  */
-export function kalshiCarryOrderSize(price: number, bookEquity: number): number {
+export function kalshiCarryOrderSize(
+  price: number,
+  bookEquity: number,
+  maxPositionPct: number = PREDICTION_MAX_POSITION_PCT,
+): number {
   if (price <= 0 || price >= 1) return 0;
-  const capDollars = (PREDICTION_MAX_POSITION_PCT / 100) * bookEquity;
+  const capDollars = (maxPositionPct / 100) * bookEquity;
   return Math.floor(capDollars / price);
 }
 
@@ -327,6 +363,26 @@ export function startPolyCryptTrader(
 ): void {
   const now = deps.now ?? (() => new Date());
   const { alpaca, kalshi } = clients;
+  // v45: adjustable params from the shared schema.
+  const p = readBotParams(bot);
+  const params = {
+    predictionMaxPositionPct: Number(p.prediction_max_position_pct),
+    cryptoMaxPositionPct: Number(p.crypto_max_position_pct),
+    predictionMaxPositions: Number(p.prediction_max_positions),
+    cryptoMaxPositions: Number(p.crypto_max_positions),
+    exposureCapPct: Number(p.exposure_cap_pct),
+    maxDailyLossPct: Number(p.max_daily_loss_pct),
+    edgeMinPoints: Number(p.edge_min_points),
+    kellyFraction: Number(p.kelly_fraction),
+    kellyHaircut: Number(p.kelly_haircut),
+    carryPriceMin: Number(p.carry_price_min),
+    carryPriceMax: Number(p.carry_price_max),
+    carryMaxDaysToClose: Number(p.carry_max_days_to_close),
+    carryMaxSpread: Number(p.carry_max_spread),
+    carryMinVolume: Number(p.carry_min_volume),
+    donchianPeriod: Number(p.donchian_period),
+    trailAtrMultiple: Number(p.trail_atr_multiple),
+  };
   const statePath =
     deps.statePath ??
     process.env.POLYCRYPT_STATE_PATH ??
@@ -412,7 +468,7 @@ export function startPolyCryptTrader(
     state.realizedByDay[day] = round2((state.realizedByDay[day] ?? 0) + pnl);
   };
   const dailyCapHit = (): boolean =>
-    realizedToday() <= -((COMBINED_DAILY_LOSS_PCT / 100) * state.startCapital);
+    realizedToday() <= -((params.maxDailyLossPct / 100) * state.startCapital);
 
   const emit = (
     partial: Omit<FleetEvent, "bot" | "decision_id" | "ts">,
@@ -439,12 +495,12 @@ export function startPolyCryptTrader(
   };
 
   const paramsSnapshot = (): string =>
-    `params snapshot: 50/50 sleeves under one cap — crypto: Donchian(${DONCHIAN_PERIOD}) hourly breakout + volume/ATR confirmation, ` +
-    `${TRAIL_ATR_MULTIPLE}× ATR(${ATR_PERIOD}) trailing stop, max ${CRYPTO_MAX_POSITION_PCT}% per position, max ${CRYPTO_MAX_POSITIONS} positions; ` +
-    `prediction (Kalshi demo): edge ≥ ${EDGE_MIN_POINTS}pts vs last-traded anchor, quarter-Kelly halved, max ${PREDICTION_MAX_POSITION_PCT}% per position / ` +
-    `${PREDICTION_MAX_MARKET_PCT}% per market, max ${PREDICTION_MAX_POSITIONS} positions, skip <24h to close; ` +
-    `carry: YES ${pct(CARRY_PRICE_MIN)}–${pct(CARRY_PRICE_MAX)} band, closes ≤${CARRY_MAX_DAYS_TO_CLOSE}d, spread ≤${Math.round(CARRY_MAX_SPREAD * 100)}pts, volume ≥${CARRY_MIN_VOLUME.toLocaleString("en-US")}, flat ${PREDICTION_MAX_POSITION_PCT}% cap sizing; Polymarket sleeve SHADOW (no paper venue); ` +
-    `combined daily_loss_cap ${COMBINED_DAILY_LOSS_PCT}%`;
+    `params snapshot: 50/50 sleeves under one cap — crypto: Donchian(${params.donchianPeriod}) hourly breakout + volume/ATR confirmation, ` +
+    `${params.trailAtrMultiple}× ATR(${ATR_PERIOD}) trailing stop, max ${params.cryptoMaxPositionPct}% per position, max ${params.cryptoMaxPositions} positions; ` +
+    `prediction (Kalshi demo): edge ≥ ${params.edgeMinPoints}pts vs last-traded anchor, Kelly ${params.kellyFraction}×${params.kellyHaircut}, max ${params.predictionMaxPositionPct}% per position / ` +
+    `${params.exposureCapPct}% per market, max ${params.predictionMaxPositions} positions, skip <24h to close; ` +
+    `carry: YES ${pct(params.carryPriceMin)}–${pct(params.carryPriceMax)} band, closes ≤${params.carryMaxDaysToClose}d, spread ≤${Math.round(params.carryMaxSpread * 100)}pts, volume ≥${params.carryMinVolume.toLocaleString("en-US")}, flat ${params.predictionMaxPositionPct}% cap sizing; Polymarket sleeve SHADOW (no paper venue); ` +
+    `combined daily_loss_cap ${params.maxDailyLossPct}%`;
 
   let haltCancelHandled = false;
   let booted = false;
@@ -497,7 +553,7 @@ export function startPolyCryptTrader(
               qty: order.filledQty,
               price: round2(order.filledAvgPrice),
               pnl: null,
-              reason: `PAPER · crypto entry filled @ ${money(order.filledAvgPrice)} — ${order.filledQty} × ${p.pair} on the Alpaca paper account; trailing stop armed at peak − ${TRAIL_ATR_MULTIPLE}× ATR ${money(p.entryAtr)}`,
+              reason: `PAPER · crypto entry filled @ ${money(order.filledAvgPrice)} — ${order.filledQty} × ${p.pair} on the Alpaca paper account; trailing stop armed at peak − ${params.trailAtrMultiple}× ATR ${money(p.entryAtr)}`,
             },
             p.decisionId,
           );
@@ -598,11 +654,11 @@ export function startPolyCryptTrader(
         pos.peak = price;
         save();
       }
-      const stop = pos.peak - TRAIL_ATR_MULTIPLE * pos.entryAtr;
+      const stop = pos.peak - params.trailAtrMultiple * pos.entryAtr;
       if (price <= stop) {
         await submitCryptoExit(
           pair,
-          `${TRAIL_ATR_MULTIPLE}× ATR trailing stop: ${pair} @ ${money(price)} is at/below the stop ${money(stop)} (peak ${money(pos.peak)} − ${TRAIL_ATR_MULTIPLE}× ATR ${money(pos.entryAtr)} since entry ${money(pos.entryPrice)})`,
+          `${params.trailAtrMultiple}× ATR trailing stop: ${pair} @ ${money(price)} is at/below the stop ${money(stop)} (peak ${money(pos.peak)} − ${params.trailAtrMultiple}× ATR ${money(pos.entryAtr)} since entry ${money(pos.entryPrice)})`,
           price,
         );
       }
@@ -631,26 +687,26 @@ export function startPolyCryptTrader(
         });
         continue;
       }
-      if (bars.length < DONCHIAN_PERIOD + ATR_PERIOD + 2) continue;
+      if (bars.length < params.donchianPeriod + ATR_PERIOD + 2) continue;
       if (state.crypto[pair] || state.pendingCrypto.some((p) => p.pair === pair)) {
         continue; // one position per pair, long or flat
       }
       const last = bars[bars.length - 1]!;
-      const level = priorHighTimed(bars, DONCHIAN_PERIOD);
+      const level = priorHighTimed(bars, params.donchianPeriod);
       if (level === null || last.close <= level) continue;
       const atrNow = atrTimed(bars, ATR_PERIOD);
       const atrPrev = atrTimed(bars.slice(0, -1), ATR_PERIOD);
       if (atrNow === null || atrPrev === null) continue;
       const priorVolumes = bars
-        .slice(-(DONCHIAN_PERIOD + 1), -1)
+        .slice(-(params.donchianPeriod + 1), -1)
         .map((b) => b.volume ?? 0);
       const avgVolume =
         priorVolumes.reduce((s, v) => s + v, 0) / Math.max(1, priorVolumes.length);
       const volumeOk = (last.volume ?? 0) > avgVolume && avgVolume > 0;
       const atrOk = atrNow > atrPrev;
       const signalText =
-        `Donchian(${DONCHIAN_PERIOD}) breakout: last completed hour closed ${money(last.close)}, above the prior ${DONCHIAN_PERIOD}-hour high ${money(level)}; ` +
-        `volume ${Math.round(last.volume ?? 0)} vs ${DONCHIAN_PERIOD}-bar avg ${Math.round(avgVolume)} (${volumeOk ? "confirmed" : "NOT confirmed"}); ` +
+        `Donchian(${params.donchianPeriod}) breakout: last completed hour closed ${money(last.close)}, above the prior ${params.donchianPeriod}-hour high ${money(level)}; ` +
+        `volume ${Math.round(last.volume ?? 0)} vs ${params.donchianPeriod}-bar avg ${Math.round(avgVolume)} (${volumeOk ? "confirmed" : "NOT confirmed"}); ` +
         `ATR(${ATR_PERIOD}) ${atrNow.toFixed(2)} vs prior ${atrPrev.toFixed(2)} (${atrOk ? "expanding" : "NOT expanding"})`;
       if (!volumeOk || !atrOk) {
         emit({
@@ -671,12 +727,12 @@ export function startPolyCryptTrader(
         state.pendingCrypto.filter((p) => p.kind === "entry").length;
       let verdict: string | null = null;
       if (dailyCapHit()) {
-        verdict = `combined daily loss cap hit — realized ${money(realizedToday())} today vs cap ${money(-((COMBINED_DAILY_LOSS_PCT / 100) * state.startCapital))} (both sleeves, one cap)`;
-      } else if (openCount >= CRYPTO_MAX_POSITIONS) {
-        verdict = `max crypto positions reached (${openCount}/${CRYPTO_MAX_POSITIONS})`;
+        verdict = `combined daily loss cap hit — realized ${money(realizedToday())} today vs cap ${money(-((params.maxDailyLossPct / 100) * state.startCapital))} (both sleeves, one cap)`;
+      } else if (openCount >= params.cryptoMaxPositions) {
+        verdict = `max crypto positions reached (${openCount}/${params.cryptoMaxPositions})`;
       }
       const target = Math.min(
-        (CRYPTO_MAX_POSITION_PCT / 100) * bookEquity(),
+        (params.cryptoMaxPositionPct / 100) * bookEquity(),
         sleeveEquity("crypto"),
       );
       const qty = roundQty(target / last.close);
@@ -703,8 +759,8 @@ export function startPolyCryptTrader(
         price: round2(last.close),
         pnl: null,
         reason:
-          `PAPER · CRYPTO signal — ${signalText} · Risk Gate: APPROVED — ${CRYPTO_MAX_POSITION_PCT}% of the ${money(bookEquity())} book capped by the crypto sleeve (${money(sleeveEquity("crypto"))}) → ${qty} × ${pair} ≈ ${money(qty * last.close)}; ` +
-          `positions ${openCount}/${CRYPTO_MAX_POSITIONS} · ${paramsSnapshot()} · order: market buy (gtc, crypto)`,
+          `PAPER · CRYPTO signal — ${signalText} · Risk Gate: APPROVED — ${params.cryptoMaxPositionPct}% of the ${money(bookEquity())} book capped by the crypto sleeve (${money(sleeveEquity("crypto"))}) → ${qty} × ${pair} ≈ ${money(qty * last.close)}; ` +
+          `positions ${openCount}/${params.cryptoMaxPositions} · ${paramsSnapshot()} · order: market buy (gtc, crypto)`,
       });
       const order = await alpaca.createOrder({
         symbol: pair,
@@ -726,7 +782,7 @@ export function startPolyCryptTrader(
       save();
     }
     console.log(
-      `[polycrypt] ${bot.name}: hourly crypto evaluation complete (PAPER) — positions ${Object.keys(state.crypto).length}/${CRYPTO_MAX_POSITIONS}; crypto sleeve ${money(sleeveEquity("crypto"))}, book ${money(bookEquity())}`,
+      `[polycrypt] ${bot.name}: hourly crypto evaluation complete (PAPER) — positions ${Object.keys(state.crypto).length}/${params.cryptoMaxPositions}; crypto sleeve ${money(sleeveEquity("crypto"))}, book ${money(bookEquity())}`,
     );
   }
 
@@ -952,7 +1008,7 @@ export function startPolyCryptTrader(
       });
       return;
     }
-    const candidates = scanKalshiEdges(markets, now());
+    const candidates = scanKalshiEdges(markets, now(), { edgeMinPoints: params.edgeMinPoints });
     let entered = 0;
     // PM14: per-scan summary — veto buckets, counted in both loops below
     // so the Decisions tab shows why a scan produced no entries instead
@@ -967,14 +1023,19 @@ export function startPolyCryptTrader(
       const openCount =
         Object.keys(state.kalshi).length +
         state.pendingKalshi.filter((p) => p.kind === "entry").length;
-      const count = kalshiOrderSize(edge, price, sleeveEquity("kalshi"), bookEquity());
+      const count = kalshiOrderSize(edge, price, sleeveEquity("kalshi"), bookEquity(), {
+        kellyFraction: params.kellyFraction,
+        kellyHaircut: params.kellyHaircut,
+        maxPositionPct: params.predictionMaxPositionPct,
+        exposureCapPct: params.exposureCapPct,
+      });
       let verdict: string | null = null;
       let vetoKind: "daily-cap" | "max-positions" | "sizing" | null = null;
       if (dailyCapHit()) {
-        verdict = `combined daily loss cap hit — realized ${money(realizedToday())} today vs cap ${money(-((COMBINED_DAILY_LOSS_PCT / 100) * state.startCapital))} (both sleeves, one cap)`;
+        verdict = `combined daily loss cap hit — realized ${money(realizedToday())} today vs cap ${money(-((params.maxDailyLossPct / 100) * state.startCapital))} (both sleeves, one cap)`;
         vetoKind = "daily-cap";
-      } else if (openCount >= PREDICTION_MAX_POSITIONS) {
-        verdict = `max prediction positions reached (${openCount}/${PREDICTION_MAX_POSITIONS})`;
+      } else if (openCount >= params.predictionMaxPositions) {
+        verdict = `max prediction positions reached (${openCount}/${params.predictionMaxPositions})`;
         vetoKind = "max-positions";
       } else if (count < 1) {
         verdict = `quarter-Kelly (halved) sizing rounds below one contract at ${pct(price)} (edge ${Math.round(edge * 100)}pts, sleeve ${money(sleeveEquity("kalshi"))})`;
@@ -982,7 +1043,7 @@ export function startPolyCryptTrader(
       }
       const signalText =
         `"${market.title}" — last traded ${pct(anchor)}, ${side.toUpperCase()} offered @ ${pct(price)}: a ${Math.round(edge * 100)}pt edge vs the anchor ` +
-        `(her threshold ${EDGE_MIN_POINTS}pts); volume ${Math.round(market.volume).toLocaleString("en-US")}, closes ${market.closeTime}`;
+        `(her threshold ${params.edgeMinPoints}pts); volume ${Math.round(market.volume).toLocaleString("en-US")}, closes ${market.closeTime}`;
       if (verdict !== null) {
         if (vetoKind === "daily-cap") vetoDailyCap += 1;
         else if (vetoKind === "max-positions") vetoMaxPositions += 1;
@@ -1006,8 +1067,8 @@ export function startPolyCryptTrader(
         price: round2(price),
         pnl: null,
         reason:
-          `PAPER (Kalshi demo) · MISPRICING signal — ${signalText} · Risk Gate: APPROVED — quarter-Kelly halved → ${count} contract(s) ≈ ${money(count * price)} ` +
-          `(caps: ${PREDICTION_MAX_POSITION_PCT}% of book per position); positions ${openCount}/${PREDICTION_MAX_POSITIONS} · ${paramsSnapshot()} · order: limit buy at the offer`,
+          `PAPER (Kalshi demo) · MISPRICING signal — ${signalText} · Risk Gate: APPROVED — Kelly ${params.kellyFraction}×${params.kellyHaircut} → ${count} contract(s) ≈ ${money(count * price)} ` +
+          `(caps: ${params.predictionMaxPositionPct}% of book per position); positions ${openCount}/${params.predictionMaxPositions} · ${paramsSnapshot()} · order: limit buy at the offer`,
       });
       const order = await kalshi.createOrder({
         ticker: market.ticker,
@@ -1039,7 +1100,13 @@ export function startPolyCryptTrader(
     // 82–89¢ band. Runs after mispricing — a market entered above is
     // pending now, so the held/pending skips keep her to one position
     // per market across both triggers.
-    const carryCandidates = scanKalshiCarry(markets, now());
+    const carryCandidates = scanKalshiCarry(markets, now(), {
+      carryPriceMin: params.carryPriceMin,
+      carryPriceMax: params.carryPriceMax,
+      carryMaxDaysToClose: params.carryMaxDaysToClose,
+      carryMaxSpread: params.carryMaxSpread,
+      carryMinVolume: params.carryMinVolume,
+    });
     let carryEntered = 0;
     for (const cand of carryCandidates) {
       const { market, price } = cand;
@@ -1048,25 +1115,25 @@ export function startPolyCryptTrader(
       const openCount =
         Object.keys(state.kalshi).length +
         state.pendingKalshi.filter((p) => p.kind === "entry").length;
-      const count = kalshiCarryOrderSize(price, bookEquity());
+      const count = kalshiCarryOrderSize(price, bookEquity(), params.predictionMaxPositionPct);
       let verdict: string | null = null;
       let vetoKind: "daily-cap" | "max-positions" | "sizing" | null = null;
       if (dailyCapHit()) {
-        verdict = `combined daily loss cap hit — realized ${money(realizedToday())} today vs cap ${money(-((COMBINED_DAILY_LOSS_PCT / 100) * state.startCapital))} (both sleeves, one cap)`;
+        verdict = `combined daily loss cap hit — realized ${money(realizedToday())} today vs cap ${money(-((params.maxDailyLossPct / 100) * state.startCapital))} (both sleeves, one cap)`;
         vetoKind = "daily-cap";
-      } else if (openCount >= PREDICTION_MAX_POSITIONS) {
-        verdict = `max prediction positions reached (${openCount}/${PREDICTION_MAX_POSITIONS})`;
+      } else if (openCount >= params.predictionMaxPositions) {
+        verdict = `max prediction positions reached (${openCount}/${params.predictionMaxPositions})`;
         vetoKind = "max-positions";
       } else if (count < 1) {
-        verdict = `flat ${PREDICTION_MAX_POSITION_PCT}%-of-book cap sizing rounds below one contract at ${pct(price)} (book ${money(bookEquity())})`;
+        verdict = `flat ${params.predictionMaxPositionPct}%-of-book cap sizing rounds below one contract at ${pct(price)} (book ${money(bookEquity())})`;
         vetoKind = "sizing";
       }
       const daysToClose =
         (Date.parse(market.closeTime) - now().getTime()) / 86_400_000;
       const signalText =
-        `"${market.title}" — YES offered @ ${pct(price)}, inside her carry band (${pct(CARRY_PRICE_MIN)}–${pct(CARRY_PRICE_MAX)}); ` +
-        `tight book (spread ${Math.round((market.yesAsk - market.yesBid) * 100)}pts ≤ ${Math.round(CARRY_MAX_SPREAD * 100)}pt cap), ` +
-        `volume ${Math.round(market.volume).toLocaleString("en-US")} (floor ${CARRY_MIN_VOLUME.toLocaleString("en-US")}), closes in ${daysToClose.toFixed(1)}d (window 24h–${CARRY_MAX_DAYS_TO_CLOSE}d)`;
+        `"${market.title}" — YES offered @ ${pct(price)}, inside her carry band (${pct(params.carryPriceMin)}–${pct(params.carryPriceMax)}); ` +
+        `tight book (spread ${Math.round((market.yesAsk - market.yesBid) * 100)}pts ≤ ${Math.round(params.carryMaxSpread * 100)}pt cap), ` +
+        `volume ${Math.round(market.volume).toLocaleString("en-US")} (floor ${params.carryMinVolume.toLocaleString("en-US")}), closes in ${daysToClose.toFixed(1)}d (window 24h–${params.carryMaxDaysToClose}d)`;
       if (verdict !== null) {
         if (vetoKind === "daily-cap") vetoDailyCap += 1;
         else if (vetoKind === "max-positions") vetoMaxPositions += 1;
@@ -1091,7 +1158,7 @@ export function startPolyCryptTrader(
         pnl: null,
         reason:
           `PAPER (Kalshi demo) · CARRY signal — ${signalText} · Risk Gate: APPROVED — flat per-position cap sizing (no model edge at band prices) → ${count} contract(s) ≈ ${money(count * price)} ` +
-          `(caps: ${PREDICTION_MAX_POSITION_PCT}% of book per position); positions ${openCount}/${PREDICTION_MAX_POSITIONS} · ${paramsSnapshot()} · order: limit buy at the offer`,
+          `(caps: ${params.predictionMaxPositionPct}% of book per position); positions ${openCount}/${params.predictionMaxPositions} · ${paramsSnapshot()} · order: limit buy at the offer`,
       });
       const order = await kalshi.createOrder({
         ticker: market.ticker,
@@ -1135,7 +1202,7 @@ export function startPolyCryptTrader(
         `entries: ${entered} mispricing + ${carryEntered} carry; vetoes: daily-cap ${vetoDailyCap}, max-positions ${vetoMaxPositions}, sizing ${vetoSizing}`,
     });
     console.log(
-      `[polycrypt] ${bot.name}: Kalshi scan complete (PAPER) — ${markets.length} markets fetched, ${candidates.length} edge candidates, ${entered} entries submitted; ${carryCandidates.length} carry candidates, ${carryEntered} carry entries submitted; prediction positions ${Object.keys(state.kalshi).length}/${PREDICTION_MAX_POSITIONS}; kalshi sleeve ${money(sleeveEquity("kalshi"))}`,
+      `[polycrypt] ${bot.name}: Kalshi scan complete (PAPER) — ${markets.length} markets fetched, ${candidates.length} edge candidates, ${entered} entries submitted; ${carryCandidates.length} carry candidates, ${carryEntered} carry entries submitted; prediction positions ${Object.keys(state.kalshi).length}/${params.predictionMaxPositions}; kalshi sleeve ${money(sleeveEquity("kalshi"))}`,
     );
   }
 

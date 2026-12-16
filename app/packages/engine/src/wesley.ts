@@ -6,7 +6,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname } from "node:path";
-import type { BotConfig, FleetEvent } from "@fleet/shared";
+import { readBotParams, type BotConfig, type FleetEvent } from "@fleet/shared";
 import type {
   AlpacaClientLike,
   AlpacaOrder,
@@ -76,6 +76,8 @@ const TICK_MS =
   Number(process.env.WESLEY_TICK_MS ?? process.env.PAPER_TICK_MS ?? 30_000) ||
   30_000;
 
+// Pick defaults for pickWheelContract's optional opts (v45: the runner
+// passes the user-adjustable params).
 const OTM_MIN_PCT = 5;
 const OTM_MAX_PCT = 10;
 const DELTA_MIN = 0.2;
@@ -87,17 +89,7 @@ const WEEKLY_MIN_DAYS = 4;
 const WEEKLY_MAX_DAYS = 12;
 const MONTHLY_MIN_DAYS = 28;
 const MONTHLY_MAX_DAYS = 45;
-/** Early exit, young tier: buy back at this fraction of premium collected. */
-const EARLY_EXIT_FRACTION = 0.5;
-/**
- * Early exit, aged tier (v35, Keith 2026-11-19): once a position is
- * EARLY_EXIT_AGE_DAYS or more old, buy back ONLY when he is up at
- * least 80% on the trade — the mid at or below this fraction (0.20)
- * of the premium collected.
- */
-const EARLY_EXIT_FRACTION_AGED = 0.2;
-const EARLY_EXIT_AGE_DAYS = 5;
-const DEFENSE_MULTIPLE = 2;
+/* Early-exit tiers + defense multiple are user params (v45). */
 const REPRICE_AFTER_MS = 60_000;
 const DAILY_BARS_LOOKBACK_DAYS = 60;
 
@@ -166,7 +158,19 @@ interface WesleyParams {
   priceMax: number;
   maxPositions: number;
   maxPositionPct: number;
+  minNotional: number;
   maxDailyLossPct: number;
+  otmMinPct: number;
+  otmMaxPct: number;
+  deltaMin: number;
+  deltaMax: number;
+  premiumFloorPct: number;
+  earlyExitFraction: number;
+  earlyExitFractionAged: number;
+  earlyExitAgeDays: number;
+  defenseMultiple: number;
+  oiMin: number;
+  spreadMaxPct: number;
 }
 
 const round2 = (n: number): number => Math.round(n * 100) / 100;
@@ -174,14 +178,6 @@ const round4 = (n: number): number => Math.round(n * 10000) / 10000;
 const money = (n: number): string =>
   `$${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
-function leadingNumber(value: unknown, fallback: number): number {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string") {
-    const m = value.match(/\d+(?:\.\d+)?/);
-    if (m) return Number(m[0]);
-  }
-  return fallback;
-}
 
 function etDate(d: Date): string {
   return new Intl.DateTimeFormat("en-CA", {
@@ -206,20 +202,38 @@ export interface WheelCandidate {
  * better premium for the risk (highest premium % of the floor base)
  * wins. Returns the best passer, or the reason none passed.
  */
+export interface PickWheelOpts {
+  otmMinPct?: number;
+  otmMaxPct?: number;
+  deltaMin?: number;
+  deltaMax?: number;
+  premiumFloorPct?: number;
+  oiMin?: number;
+  spreadMaxPct?: number;
+}
+
 export function pickWheelContract(
   candidates: { contract: OptionContract; snapshot: OptionSnapshot }[],
   today: string,
   direction: "put" | "call",
   spot: number,
+  opts: PickWheelOpts = {},
 ): { ok: true; candidate: WheelCandidate } | { ok: false; reason: string } {
+  const otmMinPct = opts.otmMinPct ?? OTM_MIN_PCT;
+  const otmMaxPct = opts.otmMaxPct ?? OTM_MAX_PCT;
+  const deltaMin = opts.deltaMin ?? DELTA_MIN;
+  const deltaMax = opts.deltaMax ?? DELTA_MAX;
+  const premiumFloorPct = opts.premiumFloorPct ?? PREMIUM_FLOOR_PCT;
+  const oiMin = opts.oiMin ?? OI_MIN;
+  const spreadMaxPct = opts.spreadMaxPct ?? SPREAD_MAX_PCT;
   const bandLo =
     direction === "put"
-      ? spot * (1 - OTM_MAX_PCT / 100)
-      : spot * (1 + OTM_MIN_PCT / 100);
+      ? spot * (1 - otmMaxPct / 100)
+      : spot * (1 + otmMinPct / 100);
   const bandHi =
     direction === "put"
-      ? spot * (1 - OTM_MIN_PCT / 100)
-      : spot * (1 + OTM_MAX_PCT / 100);
+      ? spot * (1 - otmMinPct / 100)
+      : spot * (1 + otmMaxPct / 100);
   let sawInBand = false;
   let best: WheelCandidate | null = null;
   for (const c of candidates) {
@@ -240,17 +254,17 @@ export function pickWheelContract(
       continue;
     }
     sawInBand = true;
-    if (contract.openInterest < OI_MIN) continue;
+    if (contract.openInterest < oiMin) continue;
     if (snapshot.mid === null || snapshot.bid <= 0 || snapshot.ask <= 0) continue;
     const spreadPct = ((snapshot.ask - snapshot.bid) / snapshot.mid) * 100;
-    if (spreadPct > SPREAD_MAX_PCT + 1e-9) continue;
+    if (spreadPct > spreadMaxPct + 1e-9) continue;
     const delta = snapshot.delta === null ? null : Math.abs(snapshot.delta);
-    if (delta === null || delta < DELTA_MIN - 1e-9 || delta > DELTA_MAX + 1e-9) {
+    if (delta === null || delta < deltaMin - 1e-9 || delta > deltaMax + 1e-9) {
       continue;
     }
     const floorBase = direction === "put" ? contract.strike : spot;
     const premiumPct = (snapshot.mid / floorBase) * 100;
-    if (premiumPct < PREMIUM_FLOOR_PCT - 1e-9) continue;
+    if (premiumPct < premiumFloorPct - 1e-9) continue;
     const cand: WheelCandidate = { ...c, premiumPct, cycle };
     if (best === null || cand.premiumPct > best.premiumPct) best = cand;
   }
@@ -258,8 +272,8 @@ export function pickWheelContract(
   return {
     ok: false,
     reason: sawInBand
-      ? `no ${direction} in the ${OTM_MIN_PCT}–${OTM_MAX_PCT}% OTM band passed every gate (OI ≥ ${OI_MIN}, spread ≤ ${SPREAD_MAX_PCT}% of mid, delta ${DELTA_MIN}–${DELTA_MAX}, premium ≥ ${PREMIUM_FLOOR_PCT}% floor) in the weekly or monthly cycle`
-      : `no ${direction} strikes listed inside the ${OTM_MIN_PCT}–${OTM_MAX_PCT}% OTM band (${money(bandLo)}–${money(bandHi)} on spot ${money(spot)}) for the weekly/monthly cycles`,
+      ? `no ${direction} in the ${otmMinPct}–${otmMaxPct}% OTM band passed every gate (OI ≥ ${oiMin}, spread ≤ ${spreadMaxPct}% of mid, delta ${deltaMin}–${deltaMax}, premium ≥ ${premiumFloorPct}% floor) in the weekly or monthly cycle`
+      : `no ${direction} strikes listed inside the ${otmMinPct}–${otmMaxPct}% OTM band (${money(bandLo)}–${money(bandHi)} on spot ${money(spot)}) for the weekly/monthly cycles`,
   };
 }
 
@@ -271,15 +285,29 @@ export function startWesleyTrader(
   deps: WesleyDeps = {},
 ): void {
   const now = deps.now ?? (() => new Date());
+  // v45: adjustable params from the shared schema.
+  const p = readBotParams(bot);
   const params: WesleyParams = {
     universe: (bot.candidate_pool ?? bot.watchlist_examples ?? []).filter(
       (v): v is string => typeof v === "string",
     ),
-    priceMin: leadingNumber(bot.rules.underlying_price_min, 5),
-    priceMax: leadingNumber(bot.rules.underlying_price_max, 55),
-    maxPositions: leadingNumber(bot.risk.max_positions, 4),
-    maxPositionPct: leadingNumber(bot.risk.max_position_pct, 100),
-    maxDailyLossPct: leadingNumber(bot.risk.max_daily_loss_pct, 6),
+    priceMin: Number(p.underlying_price_min),
+    priceMax: Number(p.underlying_price_max),
+    maxPositions: Number(p.max_positions),
+    maxPositionPct: Number(p.max_position_pct),
+    minNotional: Number(p.min_notional),
+    maxDailyLossPct: Number(p.max_daily_loss_pct),
+    otmMinPct: Number(p.otm_min_pct),
+    otmMaxPct: Number(p.otm_max_pct),
+    deltaMin: Number(p.delta_min),
+    deltaMax: Number(p.delta_max),
+    premiumFloorPct: Number(p.premium_floor_pct),
+    earlyExitFraction: Number(p.early_exit_fraction),
+    earlyExitFractionAged: Number(p.early_exit_fraction_aged),
+    earlyExitAgeDays: Number(p.early_exit_age_days),
+    defenseMultiple: Number(p.defense_multiple),
+    oiMin: Number(p.oi_min),
+    spreadMaxPct: Number(p.spread_max_pct),
   };
   const statePath =
     deps.statePath ??
@@ -396,10 +424,10 @@ export function startWesleyTrader(
   };
 
   const paramsSnapshot = (): string =>
-    `params snapshot: underlyings $${params.priceMin}–$${params.priceMax}, strikes ${OTM_MIN_PCT}–${OTM_MAX_PCT}% OTM, ` +
-    `delta ${DELTA_MIN}–${DELTA_MAX}, OI ≥ ${OI_MIN}, spread ≤ ${SPREAD_MAX_PCT}% of mid, premium floor ${PREMIUM_FLOOR_PCT}%, ` +
+    `params snapshot: underlyings $${params.priceMin}–$${params.priceMax}, strikes ${params.otmMinPct}–${params.otmMaxPct}% OTM, ` +
+    `delta ${params.deltaMin}–${params.deltaMax}, OI ≥ ${params.oiMin}, spread ≤ ${params.spreadMaxPct}% of mid, premium floor ${params.premiumFloorPct}%, ` +
     `weekly ${WEEKLY_MIN_DAYS}–${WEEKLY_MAX_DAYS}d / monthly ${MONTHLY_MIN_DAYS}–${MONTHLY_MAX_DAYS}d cycles, ` +
-    `early exit at ${EARLY_EXIT_FRACTION * 100}% of premium (under ${EARLY_EXIT_AGE_DAYS} days old) / ${EARLY_EXIT_FRACTION_AGED * 100}% of premium (${EARLY_EXIT_AGE_DAYS}+ days old, up ≥80%), defense at ${DEFENSE_MULTIPLE}× premium, ` +
+    `early exit at ${params.earlyExitFraction * 100}% of premium (under ${params.earlyExitAgeDays} days old) / ${params.earlyExitFractionAged * 100}% of premium (${params.earlyExitAgeDays}+ days old, up ≥80%), defense at ${params.defenseMultiple}× premium, ` +
     `max_positions ${params.maxPositions}, max_position ${params.maxPositionPct}%, daily_loss_cap ${params.maxDailyLossPct}%`;
 
   let haltCancelHandled = false;
@@ -805,23 +833,23 @@ export function startWesleyTrader(
             86_400_000,
         ),
       );
-      const aged = ageDays >= EARLY_EXIT_AGE_DAYS;
+      const aged = ageDays >= params.earlyExitAgeDays;
       const earlyExitFraction = aged
-        ? EARLY_EXIT_FRACTION_AGED
-        : EARLY_EXIT_FRACTION;
+        ? params.earlyExitFractionAged
+        : params.earlyExitFraction;
       if (mid <= pos.entryPremium * earlyExitFraction) {
         await submitBuyBack(
           symbol,
           aged
-            ? `early exit — mid ${money(mid)} is at or below ${EARLY_EXIT_FRACTION_AGED * 100}% of the ${money(pos.entryPremium)} premium collected — up at least 80% on the trade (position entered ${entryDate}, ${ageDays} days ago; the ${EARLY_EXIT_AGE_DAYS}+-day tier requires the 80% capture); bank the rent and redeploy`
-            : `early exit — mid ${money(mid)} is at or below ${EARLY_EXIT_FRACTION * 100}% of the ${money(pos.entryPremium)} premium collected (position entered ${entryDate}, ${ageDays} day(s) ago; under-${EARLY_EXIT_AGE_DAYS}-day tier); bank the rent and redeploy`,
+            ? `early exit — mid ${money(mid)} is at or below ${params.earlyExitFractionAged * 100}% of the ${money(pos.entryPremium)} premium collected — up at least 80% on the trade (position entered ${entryDate}, ${ageDays} days ago; the ${params.earlyExitAgeDays}+-day tier requires the 80% capture); bank the rent and redeploy`
+            : `early exit — mid ${money(mid)} is at or below ${params.earlyExitFraction * 100}% of the ${money(pos.entryPremium)} premium collected (position entered ${entryDate}, ${ageDays} day(s) ago; under-${params.earlyExitAgeDays}-day tier); bank the rent and redeploy`,
           false,
           mid,
         );
-      } else if (mid >= pos.entryPremium * DEFENSE_MULTIPLE) {
+      } else if (mid >= pos.entryPremium * params.defenseMultiple) {
         await submitBuyBack(
           symbol,
-          `defense — mid ${money(mid)} reached 2× the ${money(pos.entryPremium)} premium collected; buy back before it costs more`,
+          `defense — mid ${money(mid)} reached ${params.defenseMultiple}× the ${money(pos.entryPremium)} premium collected; buy back before it costs more`,
           true,
           mid,
         );
@@ -883,7 +911,15 @@ export function startWesleyTrader(
     const candidates = contracts
       .filter((c) => snapshots.has(c.symbol))
       .map((c) => ({ contract: c, snapshot: snapshots.get(c.symbol)! }));
-    const pick = pickWheelContract(candidates, today, direction, spot);
+    const pick = pickWheelContract(candidates, today, direction, spot, {
+      otmMinPct: params.otmMinPct,
+      otmMaxPct: params.otmMaxPct,
+      deltaMin: params.deltaMin,
+      deltaMax: params.deltaMax,
+      premiumFloorPct: params.premiumFloorPct,
+      oiMin: params.oiMin,
+      spreadMaxPct: params.spreadMaxPct,
+    });
     if (!pick.ok) {
       emit({
         type: "signal",
@@ -923,6 +959,12 @@ export function startWesleyTrader(
       verdict = `daily loss cap hit — realized ${money(realizedToday())} today vs cap ${money(-((params.maxDailyLossPct / 100) * state.startCapital))}`;
     } else if (effectivePositions >= params.maxPositions) {
       verdict = `max positions reached (${positionCount()}/${params.maxPositions})`;
+    } else if (
+      qty >= 1 &&
+      (direction === "put" ? contract.strike : spot) * 100 * qty <
+        params.minNotional
+    ) {
+      verdict = `commitment ${money((direction === "put" ? contract.strike : spot) * 100 * qty)} is below the ${money(params.minNotional)} minimum purchase`;
     } else if (qty < 1) {
       verdict =
         direction === "put"
@@ -1274,7 +1316,7 @@ export function startWesleyTrader(
   console.log(
     `[wesley] ${bot.name}: Phase 12 live-paper wheel runner started — universe ${params.universe.join("/")}, ` +
       `book ${money(bookEquity())}, cash ${money(state.cash)} (reserved ${money(reservedCash())}), ` +
-      `daily evaluation in market hours, early-exit ${EARLY_EXIT_FRACTION * 100}% (<${EARLY_EXIT_AGE_DAYS}d) / ${EARLY_EXIT_FRACTION_AGED * 100}% (${EARLY_EXIT_AGE_DAYS}d+) / defense ${DEFENSE_MULTIPLE}× on the fast tick`,
+      `daily evaluation in market hours, early-exit ${params.earlyExitFraction * 100}% (<${params.earlyExitAgeDays}d) / ${params.earlyExitFractionAged * 100}% (${params.earlyExitAgeDays}d+) / defense ${params.defenseMultiple}× on the fast tick`,
   );
   void tick();
   setInterval(() => void tick(), tickMs);

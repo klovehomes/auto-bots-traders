@@ -18,6 +18,13 @@ rules:
   holdings_mix: 75% of invested capital in options, 25% in shares of the same underlyings (rebalance band 70–80%)
   contracts: long calls on bullish breakouts, long puts on bearish breakdowns; strike 5% out of the money (nearest listed strike at-or-beyond 5% OTM); contracts sized so premium is at least $95 per position, never over the 6% cap; expiry 2–4 weeks out
   earnings_guard: no new entries within 5 days of the underlying's earnings report
+  atr_min_pct: 3.5
+  otm_target_pct: 5
+  expiry_min_days: 14
+  expiry_max_days: 28
+  earnings_guard_days: 5
+  oi_min: 1000
+  spread_max_pct: 10
 risk:
   max_position_pct: 6 (premium paid per options position)
   min_premium_dollars: 95 (minimum premium paid per options position; contracts are sized up to reach it)

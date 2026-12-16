@@ -6,7 +6,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname } from "node:path";
-import type { BotConfig, FleetEvent } from "@fleet/shared";
+import { readBotParams, type BotConfig, type FleetEvent } from "@fleet/shared";
 import type {
   AlpacaClientLike,
   AlpacaOrder,
@@ -80,16 +80,7 @@ const LEGACY_STARTING_CAPITAL = 5000;
 const TICK_MS = Number(process.env.PAPER_TICK_MS ?? 30_000) || 30_000;
 const BARS_LOOKBACK_DAYS = 420;
 
-/**
- * Anti-stall rule (v41, Keith 2026-12-10): if she has not executed a
- * trade on any stock in this many trading days, she buys the top 2
- * movers of the latest $200B four-category scan. The stall-buy
- * overrides the SPY-regime gate — it fires even when SPY is below
- * its 200DMA — but every other Risk Gate check still applies.
- */
-const ANTI_STALL_INACTIVITY_SESSIONS = 5;
-/** How many movers from the top of the scan list a stall-buy takes. */
-const ANTI_STALL_TOP_N = 2;
+/* Anti-stall inactivity/top-N are user params (v45) — see params. */
 /** A scan older than this many completed sessions is stale: no trade. */
 const ANTI_STALL_MAX_SCAN_AGE_SESSIONS = 5;
 /** Where the daily scan JSONs land; overridable (TRENDIA_SCAN_DIR). */
@@ -154,6 +145,12 @@ interface PaperState {
 }
 
 interface TrendiaParams {
+  breakoutDays: number;
+  rsiPeriod: number;
+  rsiMin: number;
+  rsiMax: number;
+  antiStallDays: number;
+  antiStallTopN: number;
   maxPositionPct: number;
   /** Minimum purchase size per position (Keith, 2026-11-14); qty is sized up to reach it. */
   minNotional: number;
@@ -168,9 +165,6 @@ const round2 = (n: number): number => Math.round(n * 100) / 100;
 const money = (n: number): string =>
   `$${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
-function numericOr(value: unknown, fallback: number): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
 
 function etDate(d: Date = new Date()): string {
   return new Intl.DateTimeFormat("en-CA", {
@@ -203,12 +197,21 @@ export function startPaperTrader(
   post: (event: FleetEvent) => Promise<void>,
   control: PaperControl,
 ): void {
+  // v45: every adjustable param comes from the shared schema
+  // (@fleet/shared params) — bot-file value when valid, else default.
+  const p = readBotParams(bot);
   const params: TrendiaParams = {
-    maxPositionPct: numericOr(bot.risk.max_position_pct, 20),
-    minNotional: numericOr(bot.risk.min_notional, 95),
-    maxPositions: numericOr(bot.risk.max_positions, 5),
-    exitBelow50dmaPct: numericOr(bot.risk.exit_below_50dma_pct, 4),
-    maxDailyLossPct: numericOr(bot.risk.max_daily_loss_pct, 1.5),
+    breakoutDays: Number(p.breakout_days),
+    rsiPeriod: Number(p.rsi_period),
+    rsiMin: Number(p.rsi_min),
+    rsiMax: Number(p.rsi_max),
+    antiStallDays: Number(p.anti_stall_days),
+    antiStallTopN: Number(p.anti_stall_top_n),
+    maxPositionPct: Number(p.max_position_pct),
+    minNotional: Number(p.min_notional),
+    maxPositions: Number(p.max_positions),
+    exitBelow50dmaPct: Number(p.exit_below_50dma_pct),
+    maxDailyLossPct: Number(p.max_daily_loss_pct),
     universe: Array.isArray(bot.universe)
       ? bot.universe.filter((v): v is string => typeof v === "string")
       : [],
@@ -322,7 +325,7 @@ export function startPaperTrader(
   const paramsSnapshot = (): string =>
     `params snapshot: max_position_pct ${params.maxPositionPct}, min_notional ${money(params.minNotional)}, max_positions ${params.maxPositions}, ` +
     `exit_rule: sell only on a daily close more than ${params.exitBelow50dmaPct}% below the 50DMA (close < 50DMA × ${(1 - params.exitBelow50dmaPct / 100).toFixed(2)}), daily_loss_cap ${params.maxDailyLossPct}%, ` +
-    `anti_stall: if no executed trade in ${ANTI_STALL_INACTIVITY_SESSIONS} trading days, buy the top ${ANTI_STALL_TOP_N} movers of the latest $${ANTI_STALL_MIN_MCAP_B}B four-category scan, each up to ${params.maxPositionPct}% of book — the stall-buy overrides the SPY-regime gate`;
+    `anti_stall: if no executed trade in ${params.antiStallDays} trading days, buy the top ${params.antiStallTopN} movers of the latest $${ANTI_STALL_MIN_MCAP_B}B four-category scan, each up to ${params.maxPositionPct}% of book — the stall-buy overrides the SPY-regime gate`;
 
   let haltCancelHandled = false;
   let booted = false;
@@ -566,19 +569,19 @@ export function startPaperTrader(
       }
 
       // Entry filters, exactly as trendia.md states them.
-      const breakout = priorHigh(bars, 20);
-      const rsi = rsiWilder(closes, 14);
+      const breakout = priorHigh(bars, params.breakoutDays);
+      const rsi = rsiWilder(closes, params.rsiPeriod);
       const trendOk = sma50 !== null && sma200 !== null && last.close > sma200 && sma50 > sma200;
       const breakoutOk = breakout !== null && last.close > breakout;
-      const rsiOk = rsi !== null && rsi >= 55 && rsi <= 80;
+      const rsiOk = rsi !== null && rsi >= params.rsiMin && rsi <= params.rsiMax;
       if (!trendOk || !breakoutOk || !rsiOk) {
         noSignal += 1;
         continue;
       }
 
       const indicators =
-        `20-day breakout: close ${money(last.close)} above prior 20-day high ${money(breakout!)}; ` +
-        `RSI(14) ${rsi!.toFixed(1)} (band 55–80); close above 200DMA ${money(sma200!)}; 50DMA ${money(sma50!)} above 200DMA`;
+        `${params.breakoutDays}-day breakout: close ${money(last.close)} above prior ${params.breakoutDays}-day high ${money(breakout!)}; ` +
+        `${`RSI(${params.rsiPeriod})`} ${rsi!.toFixed(1)} (band ${params.rsiMin}–${params.rsiMax}); close above 200DMA ${money(sma200!)}; 50DMA ${money(sma50!)} above 200DMA`;
 
       // ---- Risk Gate (shared with the v41 anti-stall buys) --------
       const { qty, estCost, verdict } = gateEntry(
@@ -629,8 +632,8 @@ export function startPaperTrader(
   /**
    * v41 anti-stall (Keith, 2026-12-10): if she has not EXECUTED a
    * trade (buy or sell) on any stock in
-   * ANTI_STALL_INACTIVITY_SESSIONS trading days, buy the top
-   * ANTI_STALL_TOP_N movers by Day % from the latest $200B
+   * params.antiStallDays trading days, buy the top
+   * params.antiStallTopN movers by Day % from the latest $200B
    * four-category scan. Sessions are counted off completed SPY bar
    * dates, so weekends and holidays never count; a book that has
    * never traded counts as stalled.
@@ -654,7 +657,7 @@ export function startPaperTrader(
     const barDates = spyBars.map((b) => b.date);
     if (barDates.length === 0) return; // no trading calendar to count against
     const sessions = sessionsSinceTrade(state.lastTradeDate, barDates);
-    if (sessions < ANTI_STALL_INACTIVITY_SESSIONS) return;
+    if (sessions < params.antiStallDays) return;
     const stallText =
       state.lastTradeDate === null
         ? "never traded"
@@ -687,7 +690,7 @@ export function startPaperTrader(
     const startISO = new Date(Date.now() - BARS_LOOKBACK_DAYS * 86_400_000).toISOString();
     let bought = 0;
     for (const stock of scan.stocks) {
-      if (bought >= ANTI_STALL_TOP_N) break;
+      if (bought >= params.antiStallTopN) break;
       if (
         held.has(stock.ticker) ||
         state.entries[stock.ticker] ||
@@ -701,7 +704,7 @@ export function startPaperTrader(
       if (!last) {
         emit({
           type: "signal", symbol: stock.ticker, side: "buy", qty: null, price: null, pnl: null,
-          reason: `PAPER · ANTI-STALL — ${stock.ticker} is a top-${ANTI_STALL_TOP_N} scan mover (Day ${dayPct}, scan as-of ${scan.asOf}) but no completed bars came back — skipped · ${paramsSnapshot()}`,
+          reason: `PAPER · ANTI-STALL — ${stock.ticker} is a top-${params.antiStallTopN} scan mover (Day ${dayPct}, scan as-of ${scan.asOf}) but no completed bars came back — skipped · ${paramsSnapshot()}`,
         });
         continue;
       }
@@ -711,14 +714,14 @@ export function startPaperTrader(
       if (verdict !== null) {
         emit({
           type: "signal", symbol: stock.ticker, side: "buy", qty, price: round2(last.close), pnl: null,
-          reason: `PAPER · ANTI-STALL entry signal — ${stock.ticker} top-${ANTI_STALL_TOP_N} scan mover (Day ${dayPct}, scan as-of ${scan.asOf}) @ ${money(last.close)} · Risk Gate: REJECTED — ${verdict} · SPY-regime gate overridden for stall-buys · ${paramsSnapshot()}`,
+          reason: `PAPER · ANTI-STALL entry signal — ${stock.ticker} top-${params.antiStallTopN} scan mover (Day ${dayPct}, scan as-of ${scan.asOf}) @ ${money(last.close)} · Risk Gate: REJECTED — ${verdict} · SPY-regime gate overridden for stall-buys · ${paramsSnapshot()}`,
         });
         continue;
       }
       const decisionId = emit({
         type: "signal", symbol: stock.ticker, side: "buy", qty, price: round2(last.close), pnl: null,
         reason:
-          `PAPER · ANTI-STALL ENTRY signal — ${stock.ticker} top-${ANTI_STALL_TOP_N} mover of the $${ANTI_STALL_MIN_MCAP_B}B four-category scan (Day ${dayPct}, scan as-of ${scan.asOf}); ${stallText} · Risk Gate: APPROVED — ${params.maxPositionPct}% of the ${money(bookEquity())} book = ${money(bookEquity() * (params.maxPositionPct / 100))} → ${qty} shares ≈ ${money(estCost)}; ` +
+          `PAPER · ANTI-STALL ENTRY signal — ${stock.ticker} top-${params.antiStallTopN} mover of the $${ANTI_STALL_MIN_MCAP_B}B four-category scan (Day ${dayPct}, scan as-of ${scan.asOf}); ${stallText} · Risk Gate: APPROVED — ${params.maxPositionPct}% of the ${money(bookEquity())} book = ${money(bookEquity() * (params.maxPositionPct / 100))} → ${qty} shares ≈ ${money(estCost)}; ` +
           `SPY-regime gate overridden for stall-buys · ${paramsSnapshot()} · order: market-on-open, fills at the next session open`,
       });
       const order: AlpacaOrder = await client.createOrder({
@@ -726,7 +729,7 @@ export function startPaperTrader(
       });
       state.pendingEntries.push({
         orderId: order.id, symbol: stock.ticker, qty, estCost,
-        decisionId, reason: `anti-stall top-${ANTI_STALL_TOP_N} scan mover (as-of ${scan.asOf}, Day ${dayPct})`,
+        decisionId, reason: `anti-stall top-${params.antiStallTopN} scan mover (as-of ${scan.asOf}, Day ${dayPct})`,
       });
       bought += 1;
       save();

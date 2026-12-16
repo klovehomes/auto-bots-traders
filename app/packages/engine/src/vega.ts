@@ -6,7 +6,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname } from "node:path";
-import type { BotConfig, FleetEvent } from "@fleet/shared";
+import { readBotParams, type BotConfig, type FleetEvent } from "@fleet/shared";
 import type {
   AlpacaClientLike,
   AlpacaOrder,
@@ -105,18 +105,16 @@ const TICK_MS =
   Number(process.env.VEGA_TICK_MS ?? process.env.PAPER_TICK_MS ?? 30_000) ||
   30_000;
 
-// Contract-selection constants, from the prose of vega.md (rules.contracts
-// / rules.options_liquidity) — the .md carries them as text. The strike
-// sits OTM_TARGET_PCT out of the money (Keith, 2026-11-03); there is no
-// delta band anymore.
+// Contract-selection defaults for pickContract's optional opts (v45:
+// the runner passes the user-adjustable params; these keep the pure
+// helper's historical behavior for harness callers). The strike sits
+// OTM_TARGET_PCT out of the money; there is no delta band.
 const OTM_TARGET_PCT = 5;
 const EXPIRY_MIN_DAYS = 14;
 const EXPIRY_MAX_DAYS = 28;
 const OI_MIN = 1000;
 const SPREAD_MAX_PCT = 10;
 const ATR_PERIOD = 20;
-const ATR_MIN_PCT = 3.5;
-const EARNINGS_GUARD_DAYS = 5;
 const EARNINGS_LOOKAHEAD_DAYS = 7;
 const REPRICE_AFTER_MS = 60_000;
 const DAILY_BARS_LOOKBACK_DAYS = 90;
@@ -202,21 +200,19 @@ interface VegaParams {
   /** v35 time stop: exit when the contract is this many CALENDAR days from expiry. */
   exitBeforeExpiryDays: number;
   maxDailyLossPct: number;
+  atrMinPct: number;
+  otmTargetPct: number;
+  expiryMinDays: number;
+  expiryMaxDays: number;
+  earningsGuardDays: number;
+  oiMin: number;
+  spreadMaxPct: number;
 }
 
 const round2 = (n: number): number => Math.round(n * 100) / 100;
 const money = (n: number): string =>
   `$${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
-/** Bot .md risk fields carry prose ("6 (premium paid...)") — take the number. */
-function leadingNumber(value: unknown, fallback: number): number {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string") {
-    const m = value.match(/\d+(?:\.\d+)?/);
-    if (m) return Number(m[0]);
-  }
-  return fallback;
-}
 
 function etDate(d: Date): string {
   return new Intl.DateTimeFormat("en-CA", {
@@ -303,10 +299,14 @@ export type PickResult =
   | { ok: true; candidate: ChainCandidate; targetStrike: number }
   | { ok: false; reason: string };
 
-function liquidityFailure(c: ChainCandidate): string | null {
+function liquidityFailure(
+  c: ChainCandidate,
+  oiMin: number,
+  spreadMaxPct: number,
+): string | null {
   const { contract, snapshot } = c;
-  if (contract.openInterest < OI_MIN) {
-    return `open interest ${contract.openInterest.toLocaleString("en-US")} < ${OI_MIN.toLocaleString("en-US")} on ${contract.symbol}`;
+  if (contract.openInterest < oiMin) {
+    return `open interest ${contract.openInterest.toLocaleString("en-US")} < ${oiMin.toLocaleString("en-US")} on ${contract.symbol}`;
   }
   if (snapshot.mid === null || snapshot.bid <= 0 || snapshot.ask <= 0) {
     return `no two-sided quote on ${contract.symbol}`;
@@ -314,8 +314,8 @@ function liquidityFailure(c: ChainCandidate): string | null {
   const spreadPct = ((snapshot.ask - snapshot.bid) / snapshot.mid) * 100;
   // "Within 10% of mid" is inclusive — the epsilon keeps an exactly-10%
   // spread from failing on floating-point dust (e.g. 2.10 − 1.90).
-  if (spreadPct > SPREAD_MAX_PCT + 1e-9) {
-    return `bid/ask spread ${spreadPct.toFixed(1)}% of mid exceeds ${SPREAD_MAX_PCT}% on ${contract.symbol} (bid ${snapshot.bid.toFixed(2)} / ask ${snapshot.ask.toFixed(2)})`;
+  if (spreadPct > spreadMaxPct + 1e-9) {
+    return `bid/ask spread ${spreadPct.toFixed(1)}% of mid exceeds ${spreadMaxPct}% on ${contract.symbol} (bid ${snapshot.bid.toFixed(2)} / ask ${snapshot.ask.toFixed(2)})`;
   }
   return null;
 }
@@ -330,14 +330,24 @@ function liquidityFailure(c: ChainCandidate): string | null {
  * never walked looking for a cheaper or more liquid strike. Delta
  * plays no part in the choice; it is recorded for the decision text.
  */
+export interface PickContractOpts {
+  otmTargetPct?: number;
+  expiryMinDays?: number;
+  expiryMaxDays?: number;
+  oiMin?: number;
+  spreadMaxPct?: number;
+}
+
 export function pickContract(
   candidates: ChainCandidate[],
   today: string,
   direction: "call" | "put",
   spot: number,
+  opts: PickContractOpts = {},
 ): PickResult {
-  const gte = addDays(today, EXPIRY_MIN_DAYS);
-  const lte = addDays(today, EXPIRY_MAX_DAYS);
+  const otmTargetPct = opts.otmTargetPct ?? OTM_TARGET_PCT;
+  const gte = addDays(today, opts.expiryMinDays ?? EXPIRY_MIN_DAYS);
+  const lte = addDays(today, opts.expiryMaxDays ?? EXPIRY_MAX_DAYS);
   const inWindow = candidates.filter(
     (c) =>
       c.contract.type === direction &&
@@ -355,8 +365,8 @@ export function pickContract(
     .sort()[0]!;
   const targetStrike =
     direction === "call"
-      ? spot * (1 + OTM_TARGET_PCT / 100)
-      : spot * (1 - OTM_TARGET_PCT / 100);
+      ? spot * (1 + otmTargetPct / 100)
+      : spot * (1 - otmTargetPct / 100);
   const beyond = inWindow.filter(
     (c) =>
       c.contract.expiry === chosenExpiry &&
@@ -368,7 +378,7 @@ export function pickContract(
     return {
       ok: false,
       reason:
-        `no ${direction} strike at-or-beyond the ${OTM_TARGET_PCT}% out-of-the-money ` +
+        `no ${direction} strike at-or-beyond the ${otmTargetPct}% out-of-the-money ` +
         `target ${money(targetStrike)} (spot ${money(spot)}) at the ${chosenExpiry} expiry`,
     };
   }
@@ -381,7 +391,7 @@ export function pickContract(
         ? b
         : a,
   );
-  const fail = liquidityFailure(picked);
+  const fail = liquidityFailure(picked, opts.oiMin ?? OI_MIN, opts.spreadMaxPct ?? SPREAD_MAX_PCT);
   if (fail !== null) return { ok: false, reason: fail };
   return { ok: true, candidate: picked, targetStrike };
 }
@@ -400,18 +410,27 @@ export function startVegaTrader(
     (process.env.VEGA_SHADOW ?? "true").trim().toLowerCase() !== "false";
   const tag = shadow ? "SHADOW" : "PAPER";
 
+  // v45: adjustable params from the shared schema.
+  const p = readBotParams(bot);
   const params: VegaParams = {
     pool: (bot.candidate_pool ?? bot.watchlist_examples ?? []).filter(
       (v): v is string => typeof v === "string",
     ),
-    priceMin: leadingNumber(bot.rules.underlying_price_min, 5),
-    maxPositionPct: leadingNumber(bot.risk.max_position_pct, 6),
-    minPremiumDollars: leadingNumber(bot.risk.min_premium_dollars, 95),
-    maxPositions: leadingNumber(bot.risk.max_positions, 6),
-    stopLossPct: leadingNumber(bot.risk.stop_loss_pct, 35),
-    takeProfitPct: leadingNumber(bot.risk.take_profit_pct, 50),
-    exitBeforeExpiryDays: leadingNumber(bot.risk.exit_before_expiry_days, 4),
-    maxDailyLossPct: leadingNumber(bot.risk.max_daily_loss_pct, 3),
+    priceMin: Number(p.underlying_price_min),
+    maxPositionPct: Number(p.max_position_pct),
+    minPremiumDollars: Number(p.min_premium_dollars),
+    maxPositions: Number(p.max_positions),
+    stopLossPct: Number(p.stop_loss_pct),
+    takeProfitPct: Number(p.take_profit_pct),
+    exitBeforeExpiryDays: Number(p.exit_before_expiry_days),
+    maxDailyLossPct: Number(p.max_daily_loss_pct),
+    atrMinPct: Number(p.atr_min_pct),
+    otmTargetPct: Number(p.otm_target_pct),
+    expiryMinDays: Number(p.expiry_min_days),
+    expiryMaxDays: Number(p.expiry_max_days),
+    earningsGuardDays: Number(p.earnings_guard_days),
+    oiMin: Number(p.oi_min),
+    spreadMaxPct: Number(p.spread_max_pct),
   };
   const statePath =
     deps.statePath ??
@@ -589,10 +608,10 @@ export function startVegaTrader(
 
   const paramsSnapshot = (): string =>
     `params snapshot: pool ${params.pool.length} symbols, price floor ${money(params.priceMin)} with no price ceiling, ` +
-    `ATR(${ATR_PERIOD}) ≥ ${ATR_MIN_PCT}% of price, strike ${OTM_TARGET_PCT}% out of the money (nearest listed at-or-beyond), contracts sized so premium ≥ ${money(params.minPremiumDollars)} and ≤ ${params.maxPositionPct}% of book, expiry ${EXPIRY_MIN_DAYS}–${EXPIRY_MAX_DAYS} days, ` +
-    `OI ≥ ${OI_MIN.toLocaleString("en-US")}, spread ≤ ${SPREAD_MAX_PCT}% of mid, premium cap ${params.maxPositionPct}% of book, ` +
+    `ATR(${ATR_PERIOD}) ≥ ${params.atrMinPct}% of price, strike ${params.otmTargetPct}% out of the money (nearest listed at-or-beyond), contracts sized so premium ≥ ${money(params.minPremiumDollars)} and ≤ ${params.maxPositionPct}% of book, expiry ${params.expiryMinDays}–${params.expiryMaxDays} days, ` +
+    `OI ≥ ${params.oiMin.toLocaleString("en-US")}, spread ≤ ${params.spreadMaxPct}% of mid, premium cap ${params.maxPositionPct}% of book, ` +
     `max_positions ${params.maxPositions}, stop ${params.stopLossPct}%, take_profit ${params.takeProfitPct}%, ` +
-    `time_stop: exit at ${params.exitBeforeExpiryDays} calendar days to expiry, daily_loss_cap ${params.maxDailyLossPct}%, earnings guard ${EARNINGS_GUARD_DAYS} days`;
+    `time_stop: exit at ${params.exitBeforeExpiryDays} calendar days to expiry, daily_loss_cap ${params.maxDailyLossPct}%, earnings guard ${params.earningsGuardDays} days`;
 
   let haltCancelHandled = false;
   let booted = false;
@@ -661,7 +680,7 @@ export function startVegaTrader(
     const date = state.earnings.bySymbol[symbol];
     if (!date) return null;
     const today = etDate(now());
-    if (date >= today && date <= addDays(today, EARNINGS_GUARD_DAYS)) {
+    if (date >= today && date <= addDays(today, params.earningsGuardDays)) {
       return date;
     }
     return null;
@@ -1060,7 +1079,7 @@ export function startVegaTrader(
       if (atr === null) continue;
       const atrPct = (atr / price) * 100;
       if (price < params.priceMin) continue;
-      if (atrPct < ATR_MIN_PCT) continue;
+      if (atrPct < params.atrMinPct) continue;
       screenedIn += 1;
 
       // ---- Signal (hourly bars): 20-hour breakout / breakdown -------
@@ -1093,7 +1112,7 @@ export function startVegaTrader(
           ? `hourly breakout: last completed hour closed ${money(lastBar.close)}, above the prior 20-hour high ${money(level)}`
           : `hourly breakdown: last completed hour closed ${money(lastBar.close)}, below the prior 20-hour low ${money(level)}`;
       const screenText =
-        `${signalText}; ATR(${ATR_PERIOD}) ${atrPct.toFixed(1)}% of price ${money(price)} (min ${ATR_MIN_PCT}%); ` +
+        `${signalText}; ATR(${ATR_PERIOD}) ${atrPct.toFixed(1)}% of price ${money(price)} (min ${params.atrMinPct}%); ` +
         `price at or above the ${money(params.priceMin)} floor (no price ceiling)`;
 
       // One options position per underlying at a time (diversification
@@ -1139,14 +1158,14 @@ export function startVegaTrader(
           qty: null,
           price: round2(price),
           pnl: null,
-          reason: `${tag} · ENTRY signal — ${screenText} · Earnings guard: ${symbol} reports ${earningsDate}, inside the ${EARNINGS_GUARD_DAYS}-day guard window — no entry · ${paramsSnapshot()}`,
+          reason: `${tag} · ENTRY signal — ${screenText} · Earnings guard: ${symbol} reports ${earningsDate}, inside the ${params.earningsGuardDays}-day guard window — no entry · ${paramsSnapshot()}`,
         });
         continue;
       }
 
       // ---- Contract pick ----------------------------------------------
-      const gte = addDays(today, EXPIRY_MIN_DAYS);
-      const lte = addDays(today, EXPIRY_MAX_DAYS);
+      const gte = addDays(today, params.expiryMinDays);
+      const lte = addDays(today, params.expiryMaxDays);
       let contracts: OptionContract[];
       try {
         contracts = await client.getOptionContracts(symbol, direction, gte, lte);
@@ -1208,10 +1227,16 @@ export function startVegaTrader(
         .map((c) => ({ contract: c, snapshot: snapshots.get(c.symbol)! }));
       const pickTarget =
         direction === "call"
-          ? price * (1 + OTM_TARGET_PCT / 100)
-          : price * (1 - OTM_TARGET_PCT / 100);
+          ? price * (1 + params.otmTargetPct / 100)
+          : price * (1 - params.otmTargetPct / 100);
       recordIv(symbol, candidates, pickTarget);
-      const pick = pickContract(candidates, today, direction, price);
+      const pick = pickContract(candidates, today, direction, price, {
+        otmTargetPct: params.otmTargetPct,
+        expiryMinDays: params.expiryMinDays,
+        expiryMaxDays: params.expiryMaxDays,
+        oiMin: params.oiMin,
+        spreadMaxPct: params.spreadMaxPct,
+      });
       if (!pick.ok) {
         noTrade += 1;
         emit({
@@ -1236,7 +1261,7 @@ export function startVegaTrader(
       const premiumDollars = qty * mid * 100;
       const contractText =
         `contract ${contract.symbol}: ${symbol} ${contract.strike} ${direction}, exp ${contract.expiry}, ` +
-        `strike ${OTM_TARGET_PCT}% out of the money (spot ${money(price)}, target ${money(pick.targetStrike)}), ` +
+        `strike ${params.otmTargetPct}% out of the money (spot ${money(price)}, target ${money(pick.targetStrike)}), ` +
         `delta ${snapshot.delta !== null ? snapshot.delta.toFixed(2) : "n/a"}, IV ${snapshot.iv !== null ? `${(snapshot.iv * 100).toFixed(0)}%` : "n/a"}, ` +
         `OI ${contract.openInterest.toLocaleString("en-US")}, bid ${snapshot.bid.toFixed(2)} / ask ${snapshot.ask.toFixed(2)} / mid ${mid.toFixed(2)}`;
 

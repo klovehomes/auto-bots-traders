@@ -6,7 +6,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname } from "node:path";
-import type { BotConfig, FleetEvent } from "@fleet/shared";
+import { readBotParams, type BotConfig, type FleetEvent } from "@fleet/shared";
 import type {
   AlpacaClientLike,
   AlpacaOrder,
@@ -55,7 +55,7 @@ import { tradingDaysBetween } from "./vega.js";
  * - Exits (checked every tick in market hours, in this order): stop
  *   loss at entry × (1 − 5%); the 5-trading-day max hold (Mon–Fri
  *   days strictly after the entry date);
- *   +7% gain at entry × 1.07 (v35; was +4%); reversion complete when the latest price
+ *   +12% gain at entry × 1.12 (v45 default; was +7% in v35, +4% before); reversion complete when the latest price
  *   reaches the current 20-day mean of completed closes.
  *
  * PHASE 6 AMENDMENT (Keith, 2026-11-04 — "we are not trying to build
@@ -68,7 +68,7 @@ import { tradingDaysBetween } from "./vega.js";
  * - The mean-reversion exit now applies ONLY to positions entered
  *   BELOW the 20-day mean (the dip she actually bought). The entry
  *   records the mean at entry and which side of it the fill was on;
- *   a position entered at/above the mean exits only on the +7%
+ *   a position entered at/above the mean exits only on the take-profit
  *   target, the −5% stop, or the 5-day max hold.
  * - Same-day re-entry cooldown: after any exit of a symbol, she does
  *   not re-enter that symbol again on the same ET trading day (the
@@ -115,12 +115,7 @@ const TICK_MS =
   Number(process.env.SNAPBACK_TICK_MS ?? process.env.PAPER_TICK_MS ?? 30_000) ||
   30_000;
 const BARS_LOOKBACK_DAYS = 420;
-const MEAN_PERIOD = 20;
 const TREND_PERIOD = 200;
-const Z_ENTRY = -2.0;
-const RSI_PERIOD = 2;
-const RSI_ENTRY = 10;
-const TAKE_PROFIT_PCT = 7; // rules.exit prose in snapback.md ("+7%") — was 4% before v35 (Keith, 2026-11-19)
 
 export interface SnapbackDeps {
   now?: () => Date;
@@ -183,6 +178,13 @@ interface SnapbackState {
 }
 
 interface SnapbackParams {
+  zEntry: number;
+  rsiPeriod: number;
+  rsiEntry: number;
+  meanPeriod: number;
+  takeProfitPct: number;
+  maxHoldDays: number;
+  homingPigeonEnabled: boolean;
   maxPositionPct: number;
   /** Minimum purchase size per position (Keith, 2026-11-14); qty is sized up to reach it. */
   minNotional: number;
@@ -208,9 +210,6 @@ const round2 = (n: number): number => Math.round(n * 100) / 100;
 const money = (n: number): string =>
   `$${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
-function numericOr(value: unknown, fallback: number): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
 
 export function startSnapbackTrader(
   bot: BotConfig,
@@ -221,12 +220,22 @@ export function startSnapbackTrader(
 ): void {
   const now = deps.now ?? (() => new Date());
 
+  // v45: adjustable params from the shared schema (bot-file value
+  // when valid, else default — take profit defaults to 12%).
+  const p = readBotParams(bot);
   const params: SnapbackParams = {
-    maxPositionPct: numericOr(bot.risk.max_position_pct, 20),
-    minNotional: numericOr(bot.risk.min_notional, 95),
-    maxPositions: numericOr(bot.risk.max_positions, 6),
-    stopLossPct: numericOr(bot.risk.stop_loss_pct, 5),
-    maxDailyLossPct: numericOr(bot.risk.max_daily_loss_pct, 1.5),
+    zEntry: Number(p.z_entry),
+    rsiPeriod: Number(p.rsi_period),
+    rsiEntry: Number(p.rsi_entry),
+    meanPeriod: Number(p.mean_period),
+    takeProfitPct: Number(p.take_profit_pct),
+    maxHoldDays: Number(p.max_hold_days),
+    homingPigeonEnabled: p.homing_pigeon_enabled === true,
+    maxPositionPct: Number(p.max_position_pct),
+    minNotional: Number(p.min_notional),
+    maxPositions: Number(p.max_positions),
+    stopLossPct: Number(p.stop_loss_pct),
+    maxDailyLossPct: Number(p.max_daily_loss_pct),
     universe: Array.isArray(bot.universe)
       ? bot.universe.filter((v): v is string => typeof v === "string")
       : [],
@@ -377,9 +386,9 @@ export function startSnapbackTrader(
 
   const paramsSnapshot = (): string =>
     `params snapshot: universe ${params.universe.length} symbols, trend filter price > ${TREND_PERIOD}DMA, ` +
-    `entry z < ${Z_ENTRY} on the ${MEAN_PERIOD}-day mean (population SD) or RSI(${RSI_PERIOD}) < ${RSI_ENTRY} or a confirmed homing pigeon ` +
+    `entry z < ${params.zEntry} on the ${params.meanPeriod}-day mean (population SD) or RSI(${params.rsiPeriod}) < ${params.rsiEntry} or a confirmed homing pigeon ` +
     `(two black daily candles, small body inside the long body, confirmed by the next close above), ` +
-    `exits at the ${MEAN_PERIOD}-day mean (only when entered below it) / +${TAKE_PROFIT_PCT}% / stop ${params.stopLossPct}% / 5 trading days max hold, no same-day re-entry after an exit, ` +
+    `exits at the ${params.meanPeriod}-day mean (only when entered below it) / +${params.takeProfitPct}% / stop ${params.stopLossPct}% / ${params.maxHoldDays} trading days max hold, no same-day re-entry after an exit, ` +
     `max_position_pct ${params.maxPositionPct}, min_notional ${money(params.minNotional)}, max_positions ${params.maxPositions}, daily_loss_cap ${params.maxDailyLossPct}%`;
 
   let haltCancelHandled = false;
@@ -418,8 +427,8 @@ export function startSnapbackTrader(
       ).toISOString();
       const bars = completedBars(await client.getDailyBars(symbol, startISO));
       const closes = bars.map((b) => b.close);
-      const mean20 = sma(closes, MEAN_PERIOD);
-      const sd20 = stdDev(closes.slice(-MEAN_PERIOD));
+      const mean20 = sma(closes, params.meanPeriod);
+      const sd20 = stdDev(closes.slice(-params.meanPeriod));
       if (mean20 === null || sd20 === null) return null;
       base = {
         date: today,
@@ -441,7 +450,7 @@ export function startSnapbackTrader(
       z: base.sd20 > 0 ? (price - base.mean20) / base.sd20 : null,
       // Wilder RSI(2) over the completed closes with the live price
       // appended as today's in-progress close (documented choice).
-      rsi2: rsiWilder([...base.closes, price], RSI_PERIOD),
+      rsi2: rsiWilder([...base.closes, price], params.rsiPeriod),
       closes: base.closes.length,
       pigeon: base.pigeon,
     };
@@ -467,7 +476,7 @@ export function startSnapbackTrader(
       entry.entryMean = stretch.mean20;
       entry.entryBelowMean = entry.entryPrice < stretch.mean20;
       console.log(
-        `[snapback] ${bot.name}: ${symbol} position predates Phase 6 — derived entry side from the current ${MEAN_PERIOD}-day mean: ` +
+        `[snapback] ${bot.name}: ${symbol} position predates Phase 6 — derived entry side from the current ${params.meanPeriod}-day mean: ` +
           `entry ${money(entry.entryPrice)} vs mean ${money(stretch.mean20)} → entered ${entry.entryBelowMean ? "BELOW" : "AT/ABOVE"} the mean ` +
           `(mean-reversion exit ${entry.entryBelowMean ? "applies" : "does not apply"})`,
       );
@@ -696,7 +705,7 @@ export function startSnapbackTrader(
         entry.entryMean = stretch.mean20;
         entry.entryBelowMean = entry.entryPrice < stretch.mean20;
         console.log(
-          `[snapback] ${bot.name}: ${symbol} position predates Phase 6 — derived entry side from the current ${MEAN_PERIOD}-day mean: ` +
+          `[snapback] ${bot.name}: ${symbol} position predates Phase 6 — derived entry side from the current ${params.meanPeriod}-day mean: ` +
             `entry ${money(entry.entryPrice)} vs mean ${money(stretch.mean20)} → entered ${entry.entryBelowMean ? "BELOW" : "AT/ABOVE"} the mean ` +
             `(mean-reversion exit ${entry.entryBelowMean ? "applies" : "does not apply"})`,
         );
@@ -704,7 +713,7 @@ export function startSnapbackTrader(
       }
       const daysHeld = tradingDaysBetween(entry.entryDate, today);
       const stopPrice = entry.entryPrice * (1 - params.stopLossPct / 100);
-      const targetPrice = entry.entryPrice * (1 + TAKE_PROFIT_PCT / 100);
+      const targetPrice = entry.entryPrice * (1 + params.takeProfitPct / 100);
       let trigger: string | null = null;
       let why = "";
       if (price <= stopPrice) {
@@ -712,13 +721,13 @@ export function startSnapbackTrader(
         why =
           `${symbol} @ ${money(price)} is ${(((entry.entryPrice - price) / entry.entryPrice) * 100).toFixed(1)}% below entry ${money(entry.entryPrice)} ` +
           `(limit ${money(stopPrice)}) after ${daysHeld} trading day(s)`;
-      } else if (daysHeld >= 5) {
-        trigger = "max hold (5 trading days)";
+      } else if (daysHeld >= params.maxHoldDays) {
+        trigger = `max hold (${params.maxHoldDays} trading days)`;
         why =
           `${symbol} entered ${entry.entryDate} @ ${money(entry.entryPrice)} has been held ${daysHeld} trading days — ` +
           `rented, never owned; current price ${money(price)} (${(((price - entry.entryPrice) / entry.entryPrice) * 100).toFixed(1)}% vs entry)`;
       } else if (price >= targetPrice) {
-        trigger = `take profit (+${TAKE_PROFIT_PCT}%)`;
+        trigger = `take profit (+${params.takeProfitPct}%)`;
         why =
           `${symbol} @ ${money(price)} is +${(((price - entry.entryPrice) / entry.entryPrice) * 100).toFixed(1)}% over entry ${money(entry.entryPrice)} ` +
           `(target ${money(targetPrice)}) after ${daysHeld} trading day(s)`;
@@ -731,9 +740,9 @@ export function startSnapbackTrader(
         // a dip bought BELOW the mean. A position entered at/above
         // the mean never takes this leg — price ≥ mean was already
         // true at its entry, which is what churned TSLA on 2026-11-04.
-        trigger = `reversion to the ${MEAN_PERIOD}-day mean`;
+        trigger = `reversion to the ${params.meanPeriod}-day mean`;
         why =
-          `${symbol} @ ${money(price)} has returned to its ${MEAN_PERIOD}-day mean ${money(stretch.mean20)} ` +
+          `${symbol} @ ${money(price)} has returned to its ${params.meanPeriod}-day mean ${money(stretch.mean20)} ` +
           `(entry ${money(entry.entryPrice)}, ${(((price - entry.entryPrice) / entry.entryPrice) * 100).toFixed(1)}% vs entry) after ${daysHeld} trading day(s)`;
       }
       if (trigger !== null) {
@@ -794,13 +803,13 @@ export function startSnapbackTrader(
         continue;
       }
 
-      const zFire = stretch.z !== null && stretch.z < Z_ENTRY;
-      const rsiFire = stretch.rsi2 !== null && stretch.rsi2 < RSI_ENTRY;
+      const zFire = stretch.z !== null && stretch.z < params.zEntry;
+      const rsiFire = stretch.rsi2 !== null && stretch.rsi2 < params.rsiEntry;
       // Homing pigeon (v29, Keith 2026-11-14): the third OR leg. It
       // fires on completed daily candles only — the pattern plus its
       // confirmation are already in the books before the first hourly
       // evaluation of the day sees them.
-      const pigeonFire = stretch.pigeon !== null;
+      const pigeonFire = params.homingPigeonEnabled && stretch.pigeon !== null;
       if (!zFire && !rsiFire && !pigeonFire) {
         noSignal += 1;
         continue;
@@ -816,10 +825,10 @@ export function startSnapbackTrader(
       }
       const legs = [
         zFire
-          ? `z-score ${stretch.z!.toFixed(2)} < ${Z_ENTRY} (price ${money(price)} vs ${MEAN_PERIOD}-day mean ${money(stretch.mean20)}, SD ${money(stretch.sd20)})`
+          ? `z-score ${stretch.z!.toFixed(2)} < ${params.zEntry} (price ${money(price)} vs ${params.meanPeriod}-day mean ${money(stretch.mean20)}, SD ${money(stretch.sd20)})`
           : null,
         rsiFire
-          ? `RSI(${RSI_PERIOD}) ${stretch.rsi2!.toFixed(1)} < ${RSI_ENTRY}`
+          ? `RSI(${params.rsiPeriod}) ${stretch.rsi2!.toFixed(1)} < ${params.rsiEntry}`
           : null,
         pigeonFire
           ? `homing pigeon (confirmed): two black daily candles ${stretch.pigeon!.firstDate} (long body) + ${stretch.pigeon!.secondDate} ` +
@@ -830,8 +839,8 @@ export function startSnapbackTrader(
         .filter((s): s is string => s !== null)
         .join(" AND ");
       const indicators =
-        `stretch: ${legs}; ${MEAN_PERIOD}-day mean ${money(stretch.mean20)}, ` +
-        `z ${stretch.z !== null ? stretch.z.toFixed(2) : "n/a"}, RSI(${RSI_PERIOD}) ${stretch.rsi2 !== null ? stretch.rsi2.toFixed(1) : "n/a"}`;
+        `stretch: ${legs}; ${params.meanPeriod}-day mean ${money(stretch.mean20)}, ` +
+        `z ${stretch.z !== null ? stretch.z.toFixed(2) : "n/a"}, RSI(${params.rsiPeriod}) ${stretch.rsi2 !== null ? stretch.rsi2.toFixed(1) : "n/a"}`;
 
       // ---- Trend filter (strategy rule, before the gate) ------------
       if (!(price > stretch.sma200)) {

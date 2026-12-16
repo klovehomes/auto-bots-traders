@@ -20,6 +20,17 @@ rules:
   cycle: weekly expiries (about 7 days) or monthly expiries (30–45 days), whichever pays the better premium for the risk
   premium_floor: skip any contract paying less than 1% of the cash secured (puts) or share value (calls) for the cycle
   liquidity: weekly options required; open interest 500+ and bid/ask within 8% of mid
+  otm_min_pct: 5
+  otm_max_pct: 10
+  delta_min: 0.2
+  delta_max: 0.3
+  premium_floor_pct: 1
+  early_exit_fraction: 0.5
+  early_exit_fraction_aged: 0.2
+  early_exit_age_days: 5
+  defense_multiple: 2
+  oi_min: 500
+  spread_max_pct: 8
 risk:
   max_position_pct: 100 (one position may use the whole account — the wheel trades in 100-share blocks, strike x 100, so smaller caps make most of the $5–$55 band untradable)
   min_notional: 95 (minimum purchase size per position — satisfied by construction, the wheel trades in 100-share blocks so one contract always commits at least $450 of capital at the $5 price floor)

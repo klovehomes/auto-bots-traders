@@ -1198,7 +1198,7 @@ export function App() {
           )}
         </section>
       ) : (
-        <Leaderboard bots={bots} stats={stats} haltedNames={haltedNames} />
+        <Leaderboard bots={bots} stats={stats} haltedNames={haltedNames} apiBase={API_BASE} />
       )}
 
       <section className="feed" aria-label="Trade stream">

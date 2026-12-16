@@ -2,12 +2,15 @@ import { useEffect, useRef, useState } from "react";
 import type { BotConfig } from "@fleet/shared/types";
 import { START_EQUITY, fmtMoney, type BotStats } from "./fleetState.js";
 import { AvatarPicker, BotAvatar } from "./avatars.js";
+import { BotSettings } from "./BotSettings.js";
 
 interface LeaderboardProps {
   bots: BotConfig[];
   stats: Map<string, BotStats>;
   /** Names of bots whose kill switch is currently engaged. */
   haltedNames?: Set<string>;
+  /** API base for the bot settings panel (v45). */
+  apiBase: string;
 }
 
 function Sparkline({ curve, color }: { curve: number[]; color: string }) {
@@ -50,9 +53,10 @@ function Sparkline({ curve, color }: { curve: number[]; color: string }) {
  * $10,000 starting allocation. Clicking a row expands the bot's .md
  * philosophy and its currently open positions.
  */
-export function Leaderboard({ bots, stats, haltedNames }: LeaderboardProps) {
+export function Leaderboard({ bots, stats, haltedNames, apiBase }: LeaderboardProps) {
   const [expanded, setExpanded] = useState<string | null>(null);
   const [pickerBot, setPickerBot] = useState<BotConfig | null>(null);
+  const [settingsBot, setSettingsBot] = useState<BotConfig | null>(null);
   const botByName = new Map(bots.map((b) => [b.name, b]));
 
   const rows = [...stats.values()]
@@ -116,6 +120,20 @@ export function Leaderboard({ bots, stats, haltedNames }: LeaderboardProps) {
                         {row.bot?.viz.avatar_accessory ?? ""}
                       </span>
                     </span>
+                    {row.bot && (
+                      <button
+                        type="button"
+                        className="settings-gear-row"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSettingsBot(row.bot!);
+                        }}
+                        title={`Adjust ${s.name}'s money rules and strategy params`}
+                        aria-label={`Settings for ${s.name}`}
+                      >
+                        ⚙
+                      </button>
+                    )}
                   </span>
                 </td>
                 <td className={s.realized >= 0 ? "pnl-pos" : "pnl-neg"}>
@@ -157,6 +175,20 @@ export function Leaderboard({ bots, stats, haltedNames }: LeaderboardProps) {
                       <span className="hint">
                         Click the avatar (or its ✎) to change it.
                       </span>
+                      {row.bot && (
+                        <button
+                          type="button"
+                          className="tab small settings-gear"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSettingsBot(row.bot!);
+                          }}
+                          title={`Adjust ${s.name}'s money rules and strategy params`}
+                          aria-label={`Settings for ${s.name}`}
+                        >
+                          ⚙ Settings
+                        </button>
+                      )}
                     </div>
                     <div className="lb-detail-grid">
                       <div>
@@ -202,6 +234,13 @@ export function Leaderboard({ bots, stats, haltedNames }: LeaderboardProps) {
       </p>
       {pickerBot && (
         <AvatarPicker bot={pickerBot} onClose={() => setPickerBot(null)} />
+      )}
+      {settingsBot && (
+        <BotSettings
+          bot={settingsBot}
+          apiBase={apiBase}
+          onClose={() => setSettingsBot(null)}
+        />
       )}
     </div>
   );

@@ -1,4 +1,4 @@
-import type { BotConfig, FleetEvent } from "@fleet/shared";
+import { readBotParams, type BotConfig, type FleetEvent, type ParamValues } from "@fleet/shared";
 
 /**
  * SIM MODE — synthetic market + activity generator for local testing.
@@ -152,6 +152,8 @@ interface SimPosition {
 
 interface BotSim {
   bot: BotConfig;
+  /** v45 adjustable params, resolved once at boot like the runners. */
+  params: ParamValues;
   equity: number;
   positions: SimPosition[];
   nextActionAt: number;
@@ -162,9 +164,6 @@ function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
-function numericOr(value: unknown, fallback: number): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
 
 function stringList(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
@@ -220,6 +219,7 @@ export function startSimulator(
   };
 
   const states: BotSim[] = bots.map((bot, i) => ({
+    params: readBotParams(bot),
     bot,
     equity: SIM_START_EQUITY,
     positions: [],
@@ -244,12 +244,14 @@ export function startSimulator(
   };
 
   const budget = (state: BotSim): number => {
-    const pct = numericOr(state.bot.risk.max_position_pct, FALLBACK_MAX_POSITION_PCT);
+    const pct = typeof state.params.max_position_pct === "number" ? state.params.max_position_pct : FALLBACK_MAX_POSITION_PCT;
     return state.equity * (pct / 100) * (0.7 + rng() * 0.5);
   };
 
   const maxPositions = (state: BotSim): number =>
-    numericOr(state.bot.risk.max_positions, FALLBACK_MAX_POSITIONS);
+    typeof state.params.max_positions === "number"
+      ? state.params.max_positions
+      : FALLBACK_MAX_POSITIONS;
 
   // --- Open-position generators, one per bot style -----------------------
 
@@ -261,7 +263,7 @@ export function startSimulator(
     // Minimum purchase (Keith, 2026-11-14): no stock position under $95
     // notional. The 20%-of-book budget already lands near $2,000, so
     // this is a guard, not a change to typical sim sizing.
-    const minNotional = numericOr(state.bot.risk.min_notional, 95);
+    const minNotional = typeof state.params.min_notional === "number" ? state.params.min_notional : 95;
     let qty = Math.max(1, Math.floor(budget(state) / price));
     if (qty * price < minNotional) qty = Math.ceil(minNotional / price);
     const reason =
@@ -290,7 +292,7 @@ export function startSimulator(
     const premium = round2(spot * (0.04 + rng() * 0.04));
     // Minimum purchase (Keith, 2026-11-14): no Vega position under $95
     // of premium — contracts sized up to reach it, same as the paper runner.
-    const minPremium = numericOr(state.bot.risk.min_premium_dollars, 95);
+    const minPremium = typeof state.params.min_premium_dollars === "number" ? state.params.min_premium_dollars : 95;
     let contracts = Math.max(1, Math.round(budget(state) / (premium * 100)));
     if (contracts * premium * 100 < minPremium) {
       contracts = Math.ceil(minPremium / (premium * 100));

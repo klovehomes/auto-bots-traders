@@ -13,11 +13,25 @@ rules:
   capital_split: 50% Polymarket sleeve / 50% crypto sleeve, rebalanced monthly; each sleeve keeps its own sub-ledger
   polymarket_sleeve: trade only when the market price differs from the model probability by 3+ points; quarter-Kelly sizing, halved until calibration is proven; skip markets resolving within 24h or with ambiguous rules; carry trigger (on the Kalshi demo venue) — buy YES at 82–89¢ when the book is tight (spread ≤ 3 points), volume is high (500+ contracts) and the market closes within 7 days, sized at the flat 3% per-position cap, held to settlement
   crypto_sleeve: 20-period Donchian breakout on hourly bars, confirmed by volume and ATR expansion; 2x ATR trailing stop; long or flat, never short
+  edge_min_points: 3
+  kelly_fraction: 0.25
+  kelly_haircut: 0.5
+  carry_price_min: 0.82
+  carry_price_max: 0.89
+  carry_max_days_to_close: 7
+  carry_max_spread: 0.03
+  carry_min_volume: 500
+  donchian_period: 20
+  trail_atr_multiple: 2
 risk:
   max_position_pct: 3 (per Polymarket position) / 15 (per crypto position)
   max_positions: 10 (Polymarket) / 3 (crypto)
   exposure_cap_pct: 5 per Polymarket market
   max_daily_loss_pct: 2.5 (the whole bot — both sleeves combined under one Risk Gate cap)
+  prediction_max_position_pct: 3
+  crypto_max_position_pct: 15
+  prediction_max_positions: 10
+  crypto_max_positions: 3
 viz:
   color: "#fbbf24"
   form: avatar_disc
