@@ -24,8 +24,8 @@ risk:
   max_position_pct: 20
   min_notional: 95 (minimum purchase size per position)
   max_positions: 5
-  exit_below_50dma_pct: 4
-  max_daily_loss_pct: 1.5
+  exit_below_50dma_pct: 4.8
+  max_daily_loss_pct: 6.8
 viz:
   color: "#22d3ee"
   form: avatar_disc

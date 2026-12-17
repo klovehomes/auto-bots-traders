@@ -17,8 +17,8 @@ rules:
   rsi_period: 2
   rsi_entry: 10
   mean_period: 20
-  take_profit_pct: 12
-  max_hold_days: 5
+  take_profit_pct: 8.1
+  max_hold_days: 40
   homing_pigeon_enabled: true
 risk:
   max_position_pct: 20
