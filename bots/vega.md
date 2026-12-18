@@ -19,7 +19,7 @@ rules:
   contracts: long calls on bullish breakouts, long puts on bearish breakdowns; strike 5% out of the money (nearest listed strike at-or-beyond 5% OTM); contracts sized so premium is at least $95 per position, never over the 6% cap; expiry 2–4 weeks out; buy limit at the bid/ask midpoint floored to the cent — never pay above true midpoint (User 2026-12-17)
   earnings_guard: no new entries within 5 days of the underlying's earnings report
   atr_min_pct: 3.5
-  otm_target_pct: 10.5
+  otm_target_pct: 5
   expiry_min_days: 14
   expiry_max_days: 28
   earnings_guard_days: 5
@@ -32,7 +32,7 @@ risk:
   stop_loss_pct: 35 (of premium paid — for options, the premium is the risk unit)
   take_profit_pct: 50 (of premium paid)
   exit_before_expiry_days: 4 (calendar days — exit any contract when it reaches 4 days from expiration if neither target is hit; replaces the old 5-trading-day time stop, User 2026-11-19)
-  max_daily_loss_pct: 17
+  max_daily_loss_pct: 15
 viz:
   color: "#f472b6"
   form: avatar_disc
