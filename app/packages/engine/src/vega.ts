@@ -58,8 +58,9 @@ import {
  *   2026-11-03). A pick over the cap is a logged rejection, once.
  * - Risk Gate: max 6 positions, 3% daily loss cap, book-commitment
  *   check — all against the same book equity the premium cap used.
- * - Orders (D5): limit at mid, one reprice after 60 s at the fresh mid,
- *   then cancel and log. Exits use close-at-market (stops must fill),
+ * - Orders (D5): limit at mid, floored to the cent so he never pays
+ *   above the true midpoint (Keith, 2026-12-17), one reprice after
+ *   60 s at the fresh floored mid, then cancel and log. Exits use close-at-market (stops must fill),
  *   triggered off live mids on the 30 s tick: +50% take profit, −35%
  *   stop, and an expiry time stop (v35, Keith 2026-11-19): exit when
  *   the contract reaches 4 CALENDAR days from expiration. The v35
@@ -210,6 +211,11 @@ interface VegaParams {
 }
 
 const round2 = (n: number): number => Math.round(n * 100) / 100;
+// Buy-limit pricing (Keith, 2026-12-17): never pay above the true
+// midpoint. A half-cent mid (e.g. bid 0.09 / ask 0.10 → mid 0.095)
+// floors to the cent below instead of rounding up. The epsilon keeps
+// an exact-cent mid from flooring a cent low on float error.
+const floor2 = (n: number): number => Math.floor(n * 100 + 1e-6) / 100;
 const money = (n: number): string =>
   `$${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
@@ -831,7 +837,7 @@ export function startVegaTrader(
             save();
             continue;
           }
-          const newLimit = round2(snap.mid);
+          const newLimit = floor2(snap.mid);
           const replacement: AlpacaOrder = await client.createOrder({
             symbol: p.contractSymbol,
             qty: p.qty,
@@ -1343,7 +1349,7 @@ export function startVegaTrader(
           underlying: symbol,
           optionType: direction,
           qty,
-          entryPremium: mid,
+          entryPremium: floor2(mid),
           entryDate: today,
           expiry: contract.expiry,
           decisionId,
@@ -1367,7 +1373,7 @@ export function startVegaTrader(
           side: "buy",
           type: "limit",
           timeInForce: "day",
-          limitPrice: round2(mid),
+          limitPrice: floor2(mid),
         });
         state.pendingEntries.push({
           orderId: order.id,
@@ -1375,7 +1381,7 @@ export function startVegaTrader(
           underlying: symbol,
           optionType: direction,
           qty,
-          limitPrice: round2(mid),
+          limitPrice: floor2(mid),
           decisionId,
           submittedAtMs: now().getTime(),
           repriced: false,

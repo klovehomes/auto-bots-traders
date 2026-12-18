@@ -16,7 +16,7 @@ rules:
   volatility_screen: 20-day ATR at least 3.5% of share price, or implied-vol percentile 70+
   options_liquidity: open interest 1,000+ contracts and bid/ask spread within 10% of mid
   holdings_mix: 75% of invested capital in options, 25% in shares of the same underlyings (rebalance band 70–80%)
-  contracts: long calls on bullish breakouts, long puts on bearish breakdowns; strike 5% out of the money (nearest listed strike at-or-beyond 5% OTM); contracts sized so premium is at least $95 per position, never over the 6% cap; expiry 2–4 weeks out
+  contracts: long calls on bullish breakouts, long puts on bearish breakdowns; strike 5% out of the money (nearest listed strike at-or-beyond 5% OTM); contracts sized so premium is at least $95 per position, never over the 6% cap; expiry 2–4 weeks out; buy limit at the bid/ask midpoint floored to the cent — never pay above true midpoint (User 2026-12-17)
   earnings_guard: no new entries within 5 days of the underlying's earnings report
   atr_min_pct: 3.5
   otm_target_pct: 10.5
