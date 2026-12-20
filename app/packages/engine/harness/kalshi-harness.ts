@@ -15,6 +15,9 @@
  *   6. order cancel issues a DELETE against the order path
  *   7. createKalshiClient() refuses a non-demo KALSHI_ENV and returns
  *      null with no keys loaded
+ *   8. open-markets fetch: mve_filter=exclude on every page, cursor
+ *      pagination followed to the cap, HTTP 429 backed off (1s/3s)
+ *      and surfaced as a partial fetch instead of a crash
  *
  * Run: npx tsx harness/kalshi-harness.ts   (from packages/engine)
  * Exit code 0 = all checks passed.
@@ -132,9 +135,30 @@ const server: Server = createServer((req, res) => {
     res.setHeader("content-type", "application/json");
     if (url.pathname === `${KALSHI_API_PREFIX}/portfolio/balance`) {
       res.end(JSON.stringify({ balance: 123456, portfolio_value: 130000 }));
+    } else if (url.pathname === `${KALSHI_API_PREFIX}/markets` && url.searchParams.get("cursor") === "page2") {
+      res.end(
+        JSON.stringify({
+          markets: [
+            {
+              ticker: "KXTEST-3",
+              title: "Second-page market",
+              yes_bid_dollars: "0.8000",
+              yes_ask_dollars: "0.8200",
+              no_bid_dollars: "0.1800",
+              no_ask_dollars: "0.2000",
+              last_price_dollars: "0.8100",
+              volume_fp: "900.00",
+              close_time: "2027-01-01T00:00:00Z",
+              status: "active",
+            },
+          ],
+          cursor: "",
+        }),
+      );
     } else if (url.pathname === `${KALSHI_API_PREFIX}/markets`) {
       res.end(
         JSON.stringify({
+          cursor: "page2",
           markets: [
             {
               ticker: "KXTEST-1",
@@ -235,8 +259,9 @@ const client = createKalshiClientWithKeys("test-key-id-1234", privatePem, {
 
 // ---------------------------------------------------------------- markets
 {
-  const markets = await client.getMarkets(200);
-  check("markets: two parsed", markets.length === 2);
+  const fetched = await client.getOpenMarkets(200);
+  const markets = fetched.markets;
+  check("markets: pagination followed the cursor (3 across 2 pages)", markets.length === 3 && fetched.pages === 2 && !fetched.rateLimited, `got ${markets.length} markets, ${fetched.pages} pages`);
   const d = markets.find((m) => m.ticker === "KXTEST-1")!;
   check(
     "markets: *_dollars shape → dollars",
@@ -249,12 +274,21 @@ const client = createKalshiClientWithKeys("test-key-id-1234", privatePem, {
     c.yesBid === 0.4 && c.yesAsk === 0.42 && c.lastPrice === 0.5 && c.volume === 77,
     `got bid=${c.yesBid} ask=${c.yesAsk} last=${c.lastPrice}`,
   );
-  const req = captured[captured.length - 1]!;
+  const pageReqs = captured.filter((r) => r.url.startsWith(`${KALSHI_API_PREFIX}/markets?`));
   check(
-    "markets request carries status=open + limit, NOT signed in query",
-    req.url.includes("status=open") && req.url.includes("limit=200"),
-    req.url,
+    "markets requests carry status=open + limit + mve_filter=exclude",
+    pageReqs.length === 2 &&
+      pageReqs.every((r) => r.url.includes("status=open") && r.url.includes("mve_filter=exclude")) &&
+      pageReqs[0]!.url.includes("limit=200"),
+    pageReqs.map((r) => r.url).join(" | "),
   );
+  check(
+    "second page request carries the cursor",
+    pageReqs[1]!.url.includes("cursor=page2"),
+    pageReqs[1]!.url,
+  );
+  const capped = await client.getOpenMarkets(2);
+  check("markets: cap stops pagination at maxMarkets", capped.markets.length === 2 && capped.pages === 1, `got ${capped.markets.length} markets, ${capped.pages} pages`);
 }
 
 // ------------------------------------------------------------------ order
@@ -281,6 +315,62 @@ const client = createKalshiClientWithKeys("test-key-id-1234", privatePem, {
   await client.cancelOrder("kord-1");
   const del = captured[captured.length - 1]!;
   check("cancel: DELETE order path", del.method === "DELETE" && del.url === `${KALSHI_API_PREFIX}/portfolio/orders/kord-1`);
+}
+
+// --------------------------------------------------- 429 backoff / partial
+{
+  const page = (tickers: string[], cursor: string) => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      cursor,
+      markets: tickers.map((ticker) => ({
+        ticker, title: ticker, yes_bid: 80, yes_ask: 82, no_bid: 18, no_ask: 20,
+        last_price: 81, volume: 900, close_time: "2027-01-01T00:00:00Z", status: "active",
+      })),
+    }),
+    text: async () => "",
+  });
+  const tooMany = { ok: false, status: 429, json: async () => ({}), text: async () => "rate limited" };
+
+  // 429 once, then success: backoff 1s, full fetch, not flagged.
+  const sleeps1: number[] = [];
+  let calls1 = 0;
+  const flaky = createKalshiClientWithKeys("k", privatePem, {
+    baseUrl: "http://mock.invalid",
+    sleepFn: async (ms) => { sleeps1.push(ms); },
+    fetchFn: (async () => {
+      calls1 += 1;
+      if (calls1 === 1) return tooMany;
+      if (calls1 === 2) return page(["KXA"], "c2");
+      return page(["KXB"], "");
+    }) as typeof fetch,
+  });
+  const recovered = await flaky.getOpenMarkets(10000);
+  check("429: single rate-limit backs off 1s and recovers", recovered.markets.length === 2 && recovered.pages === 2 && !recovered.rateLimited && sleeps1.join(",") === "1000", `markets=${recovered.markets.length} sleeps=${sleeps1.join(",")}`);
+
+  // Persistent 429 mid-pagination: partial page kept, flagged, no crash.
+  const sleeps2: number[] = [];
+  let calls2 = 0;
+  const limited = createKalshiClientWithKeys("k", privatePem, {
+    baseUrl: "http://mock.invalid",
+    sleepFn: async (ms) => { sleeps2.push(ms); },
+    fetchFn: (async () => {
+      calls2 += 1;
+      return calls2 === 1 ? page(["KXA", "KXB"], "c2") : tooMany;
+    }) as typeof fetch,
+  });
+  const partial = await limited.getOpenMarkets(10000);
+  check("429: persistent limit mid-pagination returns partial fetch, flagged", partial.markets.length === 2 && partial.pages === 1 && partial.rateLimited && sleeps2.join(",") === "1000,3000", `markets=${partial.markets.length} pages=${partial.pages} sleeps=${sleeps2.join(",")}`);
+
+  // Persistent 429 on the first page: empty, flagged, scan skips cleanly.
+  const blocked = createKalshiClientWithKeys("k", privatePem, {
+    baseUrl: "http://mock.invalid",
+    sleepFn: async () => undefined,
+    fetchFn: (async () => tooMany) as typeof fetch,
+  });
+  const empty = await blocked.getOpenMarkets(10000);
+  check("429: first-page limit returns empty flagged fetch (no crash)", empty.markets.length === 0 && empty.pages === 0 && empty.rateLimited);
 }
 
 // --------------------------------------------------- signature sweep + env

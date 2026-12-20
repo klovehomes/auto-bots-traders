@@ -30,6 +30,11 @@
  *      markets, carry volume floor lowered to 500 (499 rejected, 500
  *      accepted), and one SCAN summary decision record per scan
  *      (fetched / candidates / entries / vetoes by reason)
+ *  10. fetch fix + carry widening (Keith, 2026-12-19): non-combo
+ *      paginated fetch (10,000 cap), carry band 75–90¢ on BOTH sides,
+ *      window 6h–14d, demo gates spread ≤10pts / volume ≥100,
+ *      CARRY YES/NO decision records, one position per market across
+ *      sides/triggers, caps still binding
  *
  * Run: npx tsx harness/polycrypt-harness.ts   (from packages/engine)
  * Exit code 0 = all checks passed.
@@ -45,13 +50,14 @@ import type {
   OptionContract,
   OptionSnapshot,
 } from "../src/alpaca.js";
-import type { KalshiClientLike, KalshiMarket, KalshiOrder } from "../src/kalshi.js";
+import type { KalshiClientLike, KalshiMarket, KalshiMarketsFetch, KalshiOrder } from "../src/kalshi.js";
 import type { PaperControl } from "../src/paper.js";
 import type { PendingLiquidation } from "../src/control.js";
 import type { DailyBar, TimedBar } from "../src/indicators.js";
 import {
   kalshiCarryOrderSize,
   kalshiOrderSize,
+  rankKalshiMarkets,
   scanKalshiCarry,
   scanKalshiEdges,
   startPolyCryptTrader,
@@ -173,7 +179,10 @@ class FakeKalshi implements KalshiClientLike {
   private seq = 0;
 
   async getBalance() { return { balanceCents: 500000, portfolioValueCents: 500000 }; }
-  async getMarkets(limit: number) { this.lastGetMarketsLimit = limit; return this.markets.map((m) => ({ ...m })); }
+  async getOpenMarkets(limit: number): Promise<KalshiMarketsFetch> {
+    this.lastGetMarketsLimit = limit;
+    return { markets: this.markets.map((m) => ({ ...m })), pages: 1, rateLimited: false };
+  }
   async getMarket(ticker: string) {
     const m = this.markets.find((x) => x.ticker === ticker);
     return m ? { ...m } : null;
@@ -386,18 +395,40 @@ function readState(path: string): Record<string, any> {
     status: "active", result: null,
     ...overrides,
   });
-  // (a) in-band, tight book, high volume, closes in 3 days → carry fires
+  // (a) in-band, tight book, high volume, closes in 3 days → carry fires (YES)
   const foundCarry = scanKalshiCarry([carryMarket()], NOW);
-  check("carry: 85¢ / closes in 3d / tight / high-volume triggers", foundCarry.length === 1 && foundCarry[0]!.price === 0.85, `got ${foundCarry.length}`);
-  // (b) outside the 82–89¢ band, both directions
-  check("carry: 80¢ is below the band — no trigger", scanKalshiCarry([carryMarket({ yesBid: 0.79, yesAsk: 0.8, lastPrice: 0.8 })], NOW).length === 0);
-  check("carry: 92¢ is above the band — no trigger", scanKalshiCarry([carryMarket({ yesBid: 0.91, yesAsk: 0.92, lastPrice: 0.92 })], NOW).length === 0);
-  // (c) closes in 10 days → outside the 7-day window
-  check("carry: closing in 10d does not trigger", scanKalshiCarry([carryMarket({ closeTime: new Date(NOW.getTime() + 240 * 3_600_000).toISOString() })], NOW).length === 0);
-  // (d) wide spread / low volume — PM14 floor is 500, not 1,000
-  check("carry: 5pt spread does not trigger", scanKalshiCarry([carryMarket({ yesBid: 0.8 })], NOW).length === 0);
-  check("carry: volume 499 (below the 500 floor) does not trigger", scanKalshiCarry([carryMarket({ volume: 499 })], NOW).length === 0);
-  check("carry: volume 500 (at the 500 floor) triggers", scanKalshiCarry([carryMarket({ volume: 500 })], NOW).length === 1);
+  check("carry: 85¢ YES / closes in 3d / tight / high-volume triggers", foundCarry.length === 1 && foundCarry[0]!.side === "yes" && foundCarry[0]!.price === 0.85, `got ${foundCarry.length}`);
+  // (b) band boundaries 75–90¢ inclusive, both sides
+  const yesAt = (ask: number) => carryMarket({ yesBid: ask - 0.01, yesAsk: ask, noBid: 1 - ask - 0.01, noAsk: 1 - ask, lastPrice: ask });
+  check("carry: YES 75¢ (band low) triggers", scanKalshiCarry([yesAt(0.75)], NOW).some((c) => c.side === "yes"));
+  check("carry: YES 90¢ (band high) triggers", scanKalshiCarry([yesAt(0.9)], NOW).some((c) => c.side === "yes"));
+  check("carry: YES 74¢ is below the band — no trigger", scanKalshiCarry([yesAt(0.74)], NOW).length === 0);
+  check("carry: YES 91¢ is above the band — no trigger", scanKalshiCarry([yesAt(0.91)], NOW).length === 0);
+  const noAt = (ask: number) => carryMarket({ yesBid: 1 - ask - 0.01, yesAsk: 1 - ask, noBid: ask - 0.01, noAsk: ask, lastPrice: 1 - ask });
+  check("carry: NO 85¢ triggers on the NO side", scanKalshiCarry([noAt(0.85)], NOW).some((c) => c.side === "no" && c.price === 0.85));
+  check("carry: NO 75¢ and 90¢ trigger; 74¢/91¢ do not",
+    scanKalshiCarry([noAt(0.75)], NOW).length === 1 &&
+    scanKalshiCarry([noAt(0.9)], NOW).length === 1 &&
+    scanKalshiCarry([noAt(0.74)], NOW).length === 0 &&
+    scanKalshiCarry([noAt(0.91)], NOW).length === 0);
+  // (c) window 6h–14d
+  const closesInH = (h: number) => carryMarket({ closeTime: new Date(NOW.getTime() + h * 3_600_000).toISOString() });
+  check("carry: closing in 5h does not trigger", scanKalshiCarry([closesInH(5)], NOW).length === 0);
+  check("carry: closing in 7h triggers", scanKalshiCarry([closesInH(7)], NOW).length === 1);
+  check("carry: closing in 13d triggers", scanKalshiCarry([closesInH(13 * 24)], NOW).length === 1);
+  check("carry: closing in 15d does not trigger", scanKalshiCarry([closesInH(15 * 24)], NOW).length === 0);
+  // (d) demo gates: spread ≤10pts, volume ≥100
+  check("carry: 10pt spread triggers", scanKalshiCarry([carryMarket({ yesBid: 0.75 })], NOW).length === 1);
+  check("carry: 11pt spread does not trigger", scanKalshiCarry([carryMarket({ yesBid: 0.74 })], NOW).length === 0);
+  check("carry: volume 99 (below the 100 floor) does not trigger", scanKalshiCarry([carryMarket({ volume: 99 })], NOW).length === 0);
+  check("carry: volume 100 (at the 100 floor) triggers", scanKalshiCarry([carryMarket({ volume: 100 })], NOW).length === 1);
+  // ranking: two-sided + volume first
+  const ranked = rankKalshiMarkets([
+    carryMarket({ ticker: "KXLOWVOL", volume: 10 }),
+    carryMarket({ ticker: "KXNOQUOTE", volume: 99999, yesBid: 0, yesAsk: 0, noBid: 0, noAsk: 0 }),
+    carryMarket({ ticker: "KXHIGHVOL", volume: 5000 }),
+  ]);
+  check("rank: two-sided high-volume first, unquoted last", ranked[0]!.ticker === "KXHIGHVOL" && ranked[2]!.ticker === "KXNOQUOTE", ranked.map((m) => m.ticker).join(","));
   // (e) mispricing boundary at the new 3pt threshold
   const edge35 = edgeMarket({ ticker: "KXE35", lastPrice: 0.6, yesBid: 0.555, yesAsk: 0.565, noBid: 0.435, noAsk: 0.445 });
   const edge25 = edgeMarket({ ticker: "KXE25", lastPrice: 0.6, yesBid: 0.565, yesAsk: 0.575, noBid: 0.425, noAsk: 0.435 });
@@ -432,7 +463,7 @@ function readState(path: string): Record<string, any> {
   check("carry runner: flat-cap count 352 (3% of the $10k book)", cBuy.count === 352, `count=${cBuy.count}`);
   check(
     "carry runner: decision record names the CARRY trigger + band",
-    events.some((e) => e.symbol === "KXCARRY" && e.reason.includes("CARRY signal") && e.reason.includes("82%") && e.reason.includes("89%")),
+    events.some((e) => e.symbol === "KXCARRY" && e.reason.includes("CARRY YES signal") && e.reason.includes("75%") && e.reason.includes("90%")),
   );
   await until("carry position tracked", () => readState(statePath).kalshi?.KXCARRY !== undefined);
   check("carry runner: position marked entryKind=carry", readState(statePath).kalshi.KXCARRY.entryKind === "carry", `got ${readState(statePath).kalshi.KXCARRY.entryKind}`);
@@ -470,10 +501,10 @@ function readState(path: string): Record<string, any> {
   check("carry: held market is not re-entered (no duplicate)", kalshiHeld.createdOrders.length === 0, `got ${kalshiHeld.createdOrders.length} orders`);
 }
 
-// ------------------------------------------- 11: PM14 — fetch 1,000 + scan summary
+// ------------------------------------------- 11: scan summary + fetch cap
 {
   // (a) an empty scan still lands exactly one summary record, and the
-  // fetch asks for the widened 1,000-market limit.
+  // fetch asks for the 10,000-market paginated cap.
   const kalshiEmpty = new FakeKalshi();
   kalshiEmpty.markets = [];
   const eventsEmpty: FleetEvent[] = [];
@@ -484,10 +515,10 @@ function readState(path: string): Record<string, any> {
   const summariesEmpty = eventsEmpty.filter((e) => e.reason.includes("SCAN summary"));
   check("summary: exactly one SCAN summary per scan (empty book)", summariesEmpty.length === 1, `got ${summariesEmpty.length}`);
   const sEmpty = summariesEmpty[0]!;
-  check("summary: empty scan counts read 0/0/0", sEmpty.reason.includes("fetched 0 markets") && sEmpty.reason.includes("edge candidates 0") && sEmpty.reason.includes("carry candidates 0") && sEmpty.reason.includes("entries: 0 mispricing + 0 carry") && sEmpty.reason.includes("vetoes: daily-cap 0, max-positions 0, sizing 0"), sEmpty.reason);
-  check("fetch: getMarkets asked for 1,000 markets", kalshiEmpty.lastGetMarketsLimit === 1000, `got ${kalshiEmpty.lastGetMarketsLimit}`);
+  check("summary: empty scan counts read 0/0/0", sEmpty.reason.includes("fetched 0 non-combo markets across 1 page(s)") && sEmpty.reason.includes("edge candidates 0") && sEmpty.reason.includes("carry candidates 0") && sEmpty.reason.includes("entries: 0 mispricing + 0 carry") && sEmpty.reason.includes("vetoes: daily-cap 0, max-positions 0, sizing 0"), sEmpty.reason);
+  check("fetch: getOpenMarkets asked for the 10,000-market paginated cap", kalshiEmpty.lastGetMarketsLimit === 10000, `got ${kalshiEmpty.lastGetMarketsLimit}`);
 
-  // (b) a carry market at the new 500 floor triggers an entry, and the
+  // (b) a carry market triggers an entry, and the
   // summary counts it — one entry, one summary, counts matching.
   const carry500: KalshiMarket = {
     ticker: "KXC500",
@@ -508,7 +539,103 @@ function readState(path: string): Record<string, any> {
   const summaries500 = events500.filter((e) => e.reason.includes("SCAN summary"));
   check("summary: exactly one SCAN summary per scan (carry entry)", summaries500.length === 1, `got ${summaries500.length}`);
   const s500 = summaries500[0]!;
-  check("summary: carry-500 counts match (1 fetched, 1 carry, 1 entry)", s500.reason.includes("fetched 1 markets") && s500.reason.includes("edge candidates 0") && s500.reason.includes("carry candidates 1") && s500.reason.includes("entries: 0 mispricing + 1 carry"), s500.reason);
+  check("summary: carry-500 counts match (1 fetched, 1 carry, 1 entry)", s500.reason.includes("fetched 1 non-combo markets across 1 page(s)") && s500.reason.includes("edge candidates 0") && s500.reason.includes("carry candidates 1") && s500.reason.includes("entries: 0 mispricing + 1 carry"), s500.reason);
+}
+
+// ------------------------------------------- 12: NO-side carry + caps at runner level
+{
+  // (a) NO-side carry entry: NO offered at 85¢, YES far below band.
+  const noCarryMarket: KalshiMarket = {
+    ticker: "KXNOCARRY", title: "NO carry market",
+    yesBid: 0.14, yesAsk: 0.15, noBid: 0.84, noAsk: 0.85,
+    lastPrice: 0.15, volume: 5000,
+    closeTime: new Date(NOW.getTime() + 72 * 3_600_000).toISOString(),
+    status: "active", result: null,
+  };
+  const kalshiNo = new FakeKalshi();
+  kalshiNo.markets = [noCarryMarket];
+  const eventsNo: FleetEvent[] = [];
+  const noPath = join(dir, "carry-no.json");
+  startPolyCryptTrader(polyBot, { alpaca: new FakeAlpaca(), kalshi: kalshiNo }, async (e) => { eventsNo.push(e); }, new FakeControl(), {
+    now: () => NOW, statePath: noPath, tickMs: 15,
+  });
+  await until("NO carry entry order", () => kalshiNo.createdOrders.some((o) => o.ticker === "KXNOCARRY" && o.action === "buy"));
+  const noBuy = kalshiNo.createdOrders.find((o) => o.ticker === "KXNOCARRY")!;
+  check("carry NO runner: NO buy at the 85¢ offer, flat-cap count", noBuy.side === "no" && noBuy.price === 0.85 && noBuy.count === 352, `side=${noBuy.side} price=${noBuy.price} count=${noBuy.count}`);
+  check("carry NO runner: decision record says CARRY NO", eventsNo.some((e) => e.symbol === "KXNOCARRY" && e.reason.includes("CARRY NO signal")));
+  await until("NO carry position tracked", () => readState(noPath).kalshi?.KXNOCARRY !== undefined);
+  const noPos = readState(noPath).kalshi.KXNOCARRY;
+  check("carry NO runner: position side=no, entryKind=carry", noPos.side === "no" && noPos.entryKind === "carry", `side=${noPos.side} kind=${noPos.entryKind}`);
+  await sleep(300);
+  check("carry NO runner: no edge-closed exit on a NO carry position", !kalshiNo.createdOrders.some((o) => o.ticker === "KXNOCARRY" && o.action === "sell"));
+
+  // (b) held on one side blocks the other side (and mispricing-held
+  // blocks carry): seed a held NO position, offer YES in-band.
+  const kalshiHeldNo = new FakeKalshi();
+  kalshiHeldNo.markets = [{
+    ticker: "KXHELDNO", title: "Held NO market",
+    yesBid: 0.84, yesAsk: 0.85, noBid: 0.15, noAsk: 0.16,
+    lastPrice: 0.85, volume: 5000,
+    closeTime: new Date(NOW.getTime() + 72 * 3_600_000).toISOString(),
+    status: "active", result: null,
+  }];
+  const heldNoPath = join(dir, "carry-held-no.json");
+  writeFileSync(heldNoPath, JSON.stringify({
+    startCapital: 10000, cryptoRealized: 0, kalshiRealized: 0,
+    realizedByDay: {}, crypto: {},
+    kalshi: {
+      KXHELDNO: {
+        ticker: "KXHELDNO", title: "Held NO market", side: "no", count: 100,
+        entryPrice: 0.85, anchor: 0.15, entryKind: "carry",
+        entryDate: "2026-12-18",
+        closeTime: kalshiHeldNo.markets[0]!.closeTime,
+        decisionId: "polycrypt9000-1",
+      },
+    },
+    pendingCrypto: [], pendingKalshi: [],
+    lastCryptoHour: null, lastKalshiScanKey: null, shadowNoteDate: null,
+    kalshiMissingNoted: false, decisionCounter: 1,
+  }));
+  startPolyCryptTrader(polyBot, { alpaca: new FakeAlpaca(), kalshi: kalshiHeldNo }, async () => undefined, new FakeControl(), {
+    now: () => NOW, statePath: heldNoPath, tickMs: 15,
+  });
+  await sleep(400);
+  check("carry: market held on NO side is not re-entered on YES", kalshiHeldNo.createdOrders.length === 0, `got ${kalshiHeldNo.createdOrders.length} orders`);
+
+  // (c) 10-position cap binds carry: seed 10 held positions, offer a
+  // fresh in-band market — veto, no order.
+  const kalshiFull = new FakeKalshi();
+  kalshiFull.markets = [{
+    ticker: "KXFRESH", title: "Fresh carry market",
+    yesBid: 0.84, yesAsk: 0.85, noBid: 0.15, noAsk: 0.16,
+    lastPrice: 0.85, volume: 5000,
+    closeTime: new Date(NOW.getTime() + 72 * 3_600_000).toISOString(),
+    status: "active", result: null,
+  }];
+  const fullPath = join(dir, "carry-full.json");
+  const seeded: Record<string, unknown> = {};
+  for (let i = 0; i < 10; i++) {
+    seeded[`KXSEED${i}`] = {
+      ticker: `KXSEED${i}`, title: `Seed ${i}`, side: "yes", count: 10,
+      entryPrice: 0.5, anchor: 0.5, entryKind: "mispricing",
+      entryDate: "2026-12-18",
+      closeTime: new Date(NOW.getTime() + 240 * 3_600_000).toISOString(),
+      decisionId: `polycrypt9000-${i + 1}`,
+    };
+  }
+  writeFileSync(fullPath, JSON.stringify({
+    startCapital: 10000, cryptoRealized: 0, kalshiRealized: 0,
+    realizedByDay: {}, crypto: {}, kalshi: seeded,
+    pendingCrypto: [], pendingKalshi: [],
+    lastCryptoHour: null, lastKalshiScanKey: null, shadowNoteDate: null,
+    kalshiMissingNoted: false, decisionCounter: 10,
+  }));
+  const eventsFull: FleetEvent[] = [];
+  startPolyCryptTrader(polyBot, { alpaca: new FakeAlpaca(), kalshi: kalshiFull }, async (e) => { eventsFull.push(e); }, new FakeControl(), {
+    now: () => NOW, statePath: fullPath, tickMs: 15,
+  });
+  await until("max-positions veto summary", () => eventsFull.some((e) => e.reason.includes("SCAN summary")));
+  check("carry: 10-position cap vetoes carry entry (no order)", kalshiFull.createdOrders.length === 0 && eventsFull.some((e) => e.reason.includes("vetoes: daily-cap 0, max-positions 1")), `orders=${kalshiFull.createdOrders.length}`);
 }
 
 await sleep(50);
