@@ -57,11 +57,29 @@ export interface KalshiOrder {
   price: number | null;
 }
 
+/** Result of one paginated open-markets fetch (see getOpenMarkets). */
+export interface KalshiMarketsFetch {
+  markets: KalshiMarket[];
+  /** Pages successfully read (0 when the first page never landed). */
+  pages: number;
+  /**
+   * True when HTTP 429 stopped the fetch early: `markets` then holds
+   * whatever pages landed before the limit (possibly none), and the
+   * caller reports a partial/skipped scan instead of crashing.
+   */
+  rateLimited: boolean;
+}
+
 export interface KalshiClientLike {
   /** Demo account balance, in cents (Kalshi reports cents). */
   getBalance(): Promise<{ balanceCents: number; portfolioValueCents: number }>;
-  /** Open markets, most-traded first as returned, capped at `limit`. */
-  getMarkets(limit: number): Promise<KalshiMarket[]>;
+  /**
+   * Open NON-multivariate markets, cursor-paginated up to
+   * `maxMarkets` total. Multivariate combo markets are excluded at
+   * the venue (`mve_filter=exclude`): the unfiltered first page is
+   * combo-dominated placeholder quotes, which starved the sleeve.
+   */
+  getOpenMarkets(maxMarkets: number): Promise<KalshiMarketsFetch>;
   getMarket(ticker: string): Promise<KalshiMarket | null>;
   createOrder(order: {
     ticker: string;
@@ -81,6 +99,8 @@ export interface KalshiClientOptions {
   privateKeyPem?: string;
   now?: () => Date;
   fetchFn?: typeof fetch;
+  /** Backoff sleeper between 429 retries; injectable for the harness. */
+  sleepFn?: (ms: number) => Promise<void>;
 }
 
 /** The exact string Kalshi expects to be signed. Exported for the harness. */
@@ -114,6 +134,16 @@ export function signKalshiRequest(
     },
     "base64",
   );
+}
+
+/** HTTP failure from the venue, carrying the status for 429 handling. */
+export class KalshiHttpError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "KalshiHttpError";
+    this.status = status;
+  }
 }
 
 /** Parse a price field that may arrive as *_dollars ("0.5600") or as integer cents. */
@@ -175,6 +205,9 @@ export function createKalshiClientWithKeys(
   const baseUrl = (options.baseUrl ?? KALSHI_DEMO_BASE_URL).replace(/\/+$/, "");
   const now = options.now ?? (() => new Date());
   const fetchFn = options.fetchFn ?? fetch;
+  const sleepFn =
+    options.sleepFn ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 
   async function request<T>(
     method: string,
@@ -206,8 +239,9 @@ export function createKalshiClientWithKeys(
       } catch {
         // status alone will have to do
       }
-      throw new Error(
+      throw new KalshiHttpError(
         `kalshi ${method} ${path}: HTTP ${res.status}${excerpt ? ` — ${excerpt}` : ""}`,
+        res.status,
       );
     }
     if (res.status === 204) return undefined as T;
@@ -226,13 +260,61 @@ export function createKalshiClientWithKeys(
       };
     },
 
-    async getMarkets(limit: number) {
-      const body = await request<{ markets?: Record<string, unknown>[] }>(
-        "GET",
-        "/markets",
-        { status: "open", limit: String(Math.max(1, Math.min(1000, limit))) },
-      );
-      return (body.markets ?? []).map(toMarket);
+    async getOpenMarkets(maxMarkets: number) {
+      // Cursor-paginated scan of the non-multivariate universe.
+      // `mve_filter=exclude` keeps combo markets (placeholder quotes,
+      // ~zero volume) out entirely — the unfiltered first page was
+      // almost all combos, so the sleeve scanned a dead universe.
+      // Pages of 1,000 (the venue cap) up to `maxMarkets` total.
+      // HTTP 429: back off (1s, then 3s) and retry the same page at
+      // most twice; if it persists, return whatever pages already
+      // landed with rateLimited set — never crash the scan, never
+      // retry-storm the venue.
+      const cap = Math.max(1, Math.floor(maxMarkets));
+      const markets: KalshiMarket[] = [];
+      const seen = new Set<string>();
+      let pages = 0;
+      let cursor: string | undefined;
+      while (markets.length < cap) {
+        const query: Record<string, string> = {
+          status: "open",
+          limit: String(Math.min(1000, cap - markets.length)),
+          mve_filter: "exclude",
+        };
+        if (cursor) query.cursor = cursor;
+        let body: { markets?: Record<string, unknown>[]; cursor?: string } | null =
+          null;
+        for (let attempt = 0; attempt < 3 && body === null; attempt++) {
+          try {
+            body = await request<{
+              markets?: Record<string, unknown>[];
+              cursor?: string;
+            }>("GET", "/markets", query);
+          } catch (err) {
+            const is429 = err instanceof KalshiHttpError && err.status === 429;
+            if (!is429) throw err;
+            if (attempt === 2) {
+              return { markets, pages, rateLimited: true };
+            }
+            await sleepFn(attempt === 0 ? 1000 : 3000);
+          }
+        }
+        if (body === null) return { markets, pages, rateLimited: true };
+        pages += 1;
+        for (const raw of body.markets ?? []) {
+          const m = toMarket(raw);
+          if (!m.ticker || seen.has(m.ticker)) continue;
+          seen.add(m.ticker);
+          markets.push(m);
+          if (markets.length >= cap) break;
+        }
+        cursor =
+          typeof body.cursor === "string" && body.cursor !== ""
+            ? body.cursor
+            : undefined;
+        if (!cursor || (body.markets ?? []).length === 0) break;
+      }
+      return { markets, pages, rateLimited: false };
     },
 
     async getMarket(ticker: string) {

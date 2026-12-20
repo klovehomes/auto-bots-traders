@@ -54,12 +54,16 @@ import {
  *   entering its final hour, or settlement (realized at the result).
  *
  *   CARRY trigger (Keith, 2026-11-22; volume floor lowered 1,000 → 500
- *   on 2026-12-05, PM14): a second, independent way into
- *   a Kalshi demo position — buy YES when the executable YES offer
- *   itself sits in the 82–89¢ near-certainty band, the market closes
- *   within 7 days (the sleeve's 24h minimum still applies), the book
- *   is tight (spread ≤ 3 points) and volume is high (≥ 500
- *   contracts). There is no model edge at those prices — the offer IS
+ *   on 2026-12-05, PM14; band/window/gates widened 2026-12-19): a
+ *   second, independent way into a Kalshi demo position — buy YES
+ *   or NO when that side's executable offer itself sits in the
+ *   75–90¢ near-certainty band, the market closes 6h–14d out, the
+ *   book is reasonably tight (spread ≤ 10 points, demo-calibrated)
+ *   and volume is ≥ 100 contracts (demo-calibrated). The scan reads
+ *   the non-multivariate universe, cursor-paginated (combo markets
+ *   excluded at the venue — the unfiltered first page was almost
+ *   all placeholder combo quotes and starved the sleeve). There is
+ *   no model edge at those prices — the offer IS
  *   the crowd's probability — so carry entries size at the flat
  *   per-position cap (3% of the book) instead of quarter-Kelly; the
  *   5%-per-market cap and the 10-position max still bind, and a market
@@ -94,12 +98,16 @@ const PREDICTION_MAX_MARKET_PCT = 5;
 const PREDICTION_MAX_POSITIONS = 10;
 const PREDICTION_MIN_VOLUME = 100;
 const PREDICTION_MAX_SPREAD = 0.15;
-const PREDICTION_MARKETS_FETCH = 1000; // PM14: widened from 200 — mispricing lives in the long tail, and the Kalshi client caps at 1,000
-const CARRY_PRICE_MIN = 0.82; // Keith's near-certainty band (2026-11-22)
-const CARRY_PRICE_MAX = 0.89;
-const CARRY_MAX_DAYS_TO_CLOSE = 7;
-const CARRY_MAX_SPREAD = 0.03; // tight book only — far under the mispricing sleeve's 15pt thin-market skip
-const CARRY_MIN_VOLUME = 500; // PM14: lowered from 1,000 (Keith, 2026-12-05) — the 1,000 floor was the binding constraint on a trigger that had fired nothing in weeks
+const PREDICTION_MARKETS_FETCH = 10_000; // non-combo markets per scan, cursor-paginated in 1,000-market pages (2026-12-19 fetch fix)
+const CARRY_PRICE_MIN = 0.75; // Keith's near-certainty band, widened 82–89¢ → 75–90¢ (2026-12-19)
+const CARRY_PRICE_MAX = 0.9;
+const CARRY_MIN_HOURS_TO_CLOSE = 6; // stays safely above the final-hour exit
+const CARRY_MAX_DAYS_TO_CLOSE = 14;
+// Demo-calibrated gates (2026-12-19): demo books are synthetic and
+// thin — spread ≤10pts / volume ≥100 is what lets carry fire there.
+// A future production path must re-tighten these deliberately.
+const CARRY_MAX_SPREAD = 0.1;
+const CARRY_MIN_VOLUME = 100;
 const KELLY_FRACTION = 0.25; // quarter-Kelly…
 const KELLY_CALIBRATION_HAIRCUT = 0.5; // …halved until calibration is proven
 const COMBINED_DAILY_LOSS_PCT = 2.5;
@@ -279,28 +287,70 @@ export function kalshiOrderSize(
 }
 
 /**
+ * Local quality ranking of the fetched universe, pure for harness
+ * testing: two-sided quotes first, then highest volume, then the
+ * tightest book, then soonest close. The trigger scans apply their
+ * own ranking on top; this just puts the most tradable markets in
+ * front of them first.
+ */
+export function rankKalshiMarkets(markets: KalshiMarket[]): KalshiMarket[] {
+  const twoSided = (m: KalshiMarket): number =>
+    (m.yesBid > 0 && m.yesAsk > 0) || (m.noBid > 0 && m.noAsk > 0) ? 0 : 1;
+  const bestSpread = (m: KalshiMarket): number => {
+    const spreads: number[] = [];
+    if (m.yesBid > 0 && m.yesAsk > 0) spreads.push(m.yesAsk - m.yesBid);
+    if (m.noBid > 0 && m.noAsk > 0) spreads.push(m.noAsk - m.noBid);
+    return spreads.length > 0 ? Math.min(...spreads) : Number.POSITIVE_INFINITY;
+  };
+  const closeMs = (m: KalshiMarket): number => {
+    const t = Date.parse(m.closeTime);
+    return Number.isFinite(t) ? t : Number.POSITIVE_INFINITY;
+  };
+  return [...markets].sort(
+    (a, b) =>
+      twoSided(a) - twoSided(b) ||
+      b.volume - a.volume ||
+      bestSpread(a) - bestSpread(b) ||
+      closeMs(a) - closeMs(b),
+  );
+}
+
+/**
  * The carry scan, pure for harness testing. Keith's second trigger
- * (2026-11-22): buy YES when the executable YES offer itself sits in
- * the 82–89¢ near-certainty band, the market closes within 7 days
- * (and at least 24h out — the sleeve's existing entry floor), the
- * book is tight (spread ≤ 3 points) and volume is high (≥ 500
- * contracts). Highest volume first — there is no edge to rank by.
+ * (2026-11-22; band/window/gates widened 2026-12-19): buy YES or NO
+ * when that side's executable offer itself sits in the 75–90¢
+ * near-certainty band, the market closes 6h–14d out, the book is
+ * reasonably tight (spread ≤ 10 points, demo-calibrated) and volume
+ * is ≥ 100 contracts (demo-calibrated). Highest volume first —
+ * there is no edge to rank by. One candidate per market: if both
+ * sides somehow qualify, the tighter book wins.
  */
 export function scanKalshiCarry(
   markets: KalshiMarket[],
   now: Date,
-): { market: KalshiMarket; price: number }[] {
-  const out: { market: KalshiMarket; price: number }[] = [];
-  const earliest = now.getTime() + 24 * 3_600_000;
+): { market: KalshiMarket; side: "yes" | "no"; price: number }[] {
+  const out: { market: KalshiMarket; side: "yes" | "no"; price: number }[] = [];
+  const earliest = now.getTime() + CARRY_MIN_HOURS_TO_CLOSE * 3_600_000;
   const latest = now.getTime() + CARRY_MAX_DAYS_TO_CLOSE * 24 * 3_600_000;
   for (const m of markets) {
     const closeMs = Date.parse(m.closeTime);
     if (!Number.isFinite(closeMs) || closeMs < earliest || closeMs > latest) continue;
     if (m.volume < CARRY_MIN_VOLUME) continue;
-    if (m.yesAsk <= 0 || m.yesBid <= 0) continue;
-    if (m.yesAsk - m.yesBid > CARRY_MAX_SPREAD) continue;
-    if (m.yesAsk < CARRY_PRICE_MIN || m.yesAsk > CARRY_PRICE_MAX) continue;
-    out.push({ market: m, price: m.yesAsk });
+    const sides = [
+      { side: "yes" as const, bid: m.yesBid, ask: m.yesAsk },
+      { side: "no" as const, bid: m.noBid, ask: m.noAsk },
+    ]
+      .filter(
+        (s) =>
+          s.ask > 0 &&
+          s.bid > 0 &&
+          s.ask - s.bid <= CARRY_MAX_SPREAD &&
+          s.ask >= CARRY_PRICE_MIN &&
+          s.ask <= CARRY_PRICE_MAX,
+      )
+      .sort((a, b) => a.ask - a.bid - (b.ask - b.bid));
+    const best = sides[0];
+    if (best) out.push({ market: m, side: best.side, price: best.ask });
   }
   return out.sort((a, b) => b.market.volume - a.market.volume);
 }
@@ -443,7 +493,7 @@ export function startPolyCryptTrader(
     `${TRAIL_ATR_MULTIPLE}× ATR(${ATR_PERIOD}) trailing stop, max ${CRYPTO_MAX_POSITION_PCT}% per position, max ${CRYPTO_MAX_POSITIONS} positions; ` +
     `prediction (Kalshi demo): edge ≥ ${EDGE_MIN_POINTS}pts vs last-traded anchor, quarter-Kelly halved, max ${PREDICTION_MAX_POSITION_PCT}% per position / ` +
     `${PREDICTION_MAX_MARKET_PCT}% per market, max ${PREDICTION_MAX_POSITIONS} positions, skip <24h to close; ` +
-    `carry: YES ${pct(CARRY_PRICE_MIN)}–${pct(CARRY_PRICE_MAX)} band, closes ≤${CARRY_MAX_DAYS_TO_CLOSE}d, spread ≤${Math.round(CARRY_MAX_SPREAD * 100)}pts, volume ≥${CARRY_MIN_VOLUME.toLocaleString("en-US")}, flat ${PREDICTION_MAX_POSITION_PCT}% cap sizing; Polymarket sleeve SHADOW (no paper venue); ` +
+    `carry: YES/NO ${pct(CARRY_PRICE_MIN)}–${pct(CARRY_PRICE_MAX)} band, closes ${CARRY_MIN_HOURS_TO_CLOSE}h–${CARRY_MAX_DAYS_TO_CLOSE}d, spread ≤${Math.round(CARRY_MAX_SPREAD * 100)}pts, volume ≥${CARRY_MIN_VOLUME.toLocaleString("en-US")} (demo-calibrated gates), flat ${PREDICTION_MAX_POSITION_PCT}% cap sizing; Polymarket sleeve SHADOW (no paper venue); ` +
     `combined daily_loss_cap ${COMBINED_DAILY_LOSS_PCT}%`;
 
   let haltCancelHandled = false;
@@ -770,7 +820,7 @@ export function startPolyCryptTrader(
               qty: order.filledCount,
               price: round2(order.price ?? p.price),
               pnl: null,
-              reason: `PAPER (Kalshi demo) · entry filled — ${order.filledCount} × ${p.side.toUpperCase()} @ ${pct(order.price ?? p.price)} on "${p.title}" (anchor ${pct(p.anchor)})${p.entryKind === "carry" ? " · CARRY entry (82–89¢ band)" : ""}`,
+              reason: `PAPER (Kalshi demo) · entry filled — ${order.filledCount} × ${p.side.toUpperCase()} @ ${pct(order.price ?? p.price)} on "${p.title}" (anchor ${pct(p.anchor)})${p.entryKind === "carry" ? ` · CARRY ${p.side.toUpperCase()} entry (${pct(CARRY_PRICE_MIN)}–${pct(CARRY_PRICE_MAX)} band)` : ""}`,
             },
             p.decisionId,
           );
@@ -938,8 +988,13 @@ export function startPolyCryptTrader(
     }
 
     let markets: KalshiMarket[];
+    let fetchPages = 0;
+    let fetchRateLimited = false;
     try {
-      markets = await kalshi.getMarkets(PREDICTION_MARKETS_FETCH);
+      const fetched = await kalshi.getOpenMarkets(PREDICTION_MARKETS_FETCH);
+      markets = rankKalshiMarkets(fetched.markets);
+      fetchPages = fetched.pages;
+      fetchRateLimited = fetched.rateLimited;
     } catch (err) {
       emit({
         type: "signal",
@@ -1035,14 +1090,15 @@ export function startPolyCryptTrader(
       save();
     }
 
-    // Carry trigger (Keith, 2026-11-22): near-certainty YES in the
-    // 82–89¢ band. Runs after mispricing — a market entered above is
-    // pending now, so the held/pending skips keep her to one position
-    // per market across both triggers.
+    // Carry trigger (Keith, 2026-11-22; widened 2026-12-19):
+    // near-certainty YES or NO in the 75–90¢ band. Runs after
+    // mispricing — a market entered above is pending now, so the
+    // held/pending skips keep her to one position per market across
+    // both triggers and both sides.
     const carryCandidates = scanKalshiCarry(markets, now());
     let carryEntered = 0;
     for (const cand of carryCandidates) {
-      const { market, price } = cand;
+      const { market, side, price } = cand;
       if (state.kalshi[market.ticker]) continue;
       if (state.pendingKalshi.some((p) => p.ticker === market.ticker)) continue;
       const openCount =
@@ -1063,10 +1119,12 @@ export function startPolyCryptTrader(
       }
       const daysToClose =
         (Date.parse(market.closeTime) - now().getTime()) / 86_400_000;
+      const sideSpread =
+        side === "yes" ? market.yesAsk - market.yesBid : market.noAsk - market.noBid;
       const signalText =
-        `"${market.title}" — YES offered @ ${pct(price)}, inside her carry band (${pct(CARRY_PRICE_MIN)}–${pct(CARRY_PRICE_MAX)}); ` +
-        `tight book (spread ${Math.round((market.yesAsk - market.yesBid) * 100)}pts ≤ ${Math.round(CARRY_MAX_SPREAD * 100)}pt cap), ` +
-        `volume ${Math.round(market.volume).toLocaleString("en-US")} (floor ${CARRY_MIN_VOLUME.toLocaleString("en-US")}), closes in ${daysToClose.toFixed(1)}d (window 24h–${CARRY_MAX_DAYS_TO_CLOSE}d)`;
+        `"${market.title}" — ${side.toUpperCase()} offered @ ${pct(price)}, inside her carry band (${pct(CARRY_PRICE_MIN)}–${pct(CARRY_PRICE_MAX)}); ` +
+        `book spread ${Math.round(sideSpread * 100)}pts ≤ ${Math.round(CARRY_MAX_SPREAD * 100)}pt cap (demo-calibrated), ` +
+        `volume ${Math.round(market.volume).toLocaleString("en-US")} (floor ${CARRY_MIN_VOLUME.toLocaleString("en-US")}), closes in ${daysToClose.toFixed(1)}d (window ${CARRY_MIN_HOURS_TO_CLOSE}h–${CARRY_MAX_DAYS_TO_CLOSE}d)`;
       if (verdict !== null) {
         if (vetoKind === "daily-cap") vetoDailyCap += 1;
         else if (vetoKind === "max-positions") vetoMaxPositions += 1;
@@ -1078,7 +1136,7 @@ export function startPolyCryptTrader(
           qty: Math.max(count, 0),
           price: round2(price),
           pnl: null,
-          reason: `PAPER (Kalshi demo) · CARRY signal — ${signalText} · Risk Gate: REJECTED — ${verdict} · ${paramsSnapshot()}`,
+          reason: `PAPER (Kalshi demo) · CARRY ${side.toUpperCase()} signal — ${signalText} · Risk Gate: REJECTED — ${verdict} · ${paramsSnapshot()}`,
         });
         continue;
       }
@@ -1090,12 +1148,12 @@ export function startPolyCryptTrader(
         price: round2(price),
         pnl: null,
         reason:
-          `PAPER (Kalshi demo) · CARRY signal — ${signalText} · Risk Gate: APPROVED — flat per-position cap sizing (no model edge at band prices) → ${count} contract(s) ≈ ${money(count * price)} ` +
+          `PAPER (Kalshi demo) · CARRY ${side.toUpperCase()} signal — ${signalText} · Risk Gate: APPROVED — flat per-position cap sizing (no model edge at band prices) → ${count} contract(s) ≈ ${money(count * price)} ` +
           `(caps: ${PREDICTION_MAX_POSITION_PCT}% of book per position); positions ${openCount}/${PREDICTION_MAX_POSITIONS} · ${paramsSnapshot()} · order: limit buy at the offer`,
       });
       const order = await kalshi.createOrder({
         ticker: market.ticker,
-        side: "yes",
+        side,
         action: "buy",
         count,
         price,
@@ -1104,12 +1162,12 @@ export function startPolyCryptTrader(
         orderId: order.id,
         ticker: market.ticker,
         kind: "entry",
-        side: "yes",
+        side,
         count,
         price,
         decisionId,
         title: market.title,
-        anchor: market.lastPrice ?? price,
+        anchor: market.lastPrice ?? (side === "yes" ? price : 1 - price),
         entryKind: "carry",
         closeTime: market.closeTime,
         trigger: null,
@@ -1131,11 +1189,11 @@ export function startPolyCryptTrader(
       price: null,
       pnl: null,
       reason:
-        `PAPER (Kalshi demo) · SCAN summary — fetched ${markets.length} markets; edge candidates ${candidates.length}, carry candidates ${carryCandidates.length}; ` +
+        `PAPER (Kalshi demo) · SCAN summary — fetched ${markets.length} non-combo markets across ${fetchPages} page(s)${fetchRateLimited ? (markets.length > 0 ? " (rate-limited 429 — partial fetch used)" : " (rate-limited 429 — scan skipped)") : ""}; edge candidates ${candidates.length}, carry candidates ${carryCandidates.length}; ` +
         `entries: ${entered} mispricing + ${carryEntered} carry; vetoes: daily-cap ${vetoDailyCap}, max-positions ${vetoMaxPositions}, sizing ${vetoSizing}`,
     });
     console.log(
-      `[polycrypt] ${bot.name}: Kalshi scan complete (PAPER) — ${markets.length} markets fetched, ${candidates.length} edge candidates, ${entered} entries submitted; ${carryCandidates.length} carry candidates, ${carryEntered} carry entries submitted; prediction positions ${Object.keys(state.kalshi).length}/${PREDICTION_MAX_POSITIONS}; kalshi sleeve ${money(sleeveEquity("kalshi"))}`,
+      `[polycrypt] ${bot.name}: Kalshi scan complete (PAPER) — ${markets.length} non-combo markets fetched across ${fetchPages} page(s)${fetchRateLimited ? " (rate-limited)" : ""}, ${candidates.length} edge candidates, ${entered} entries submitted; ${carryCandidates.length} carry candidates, ${carryEntered} carry entries submitted; prediction positions ${Object.keys(state.kalshi).length}/${PREDICTION_MAX_POSITIONS}; kalshi sleeve ${money(sleeveEquity("kalshi"))}`,
     );
   }
 
