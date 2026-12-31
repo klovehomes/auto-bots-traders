@@ -12,11 +12,12 @@ schedule: evaluate hourly during market hours
 rules:
   trend_filter: only buy dips when price is above the 200DMA (uptrend intact)
   entry: z-score below -2.0 on the 20-day mean, or RSI(2) below 10, or a confirmed homing pigeon — two black daily candles, the second small body inside the long first body, second close below its 10-day average, confirmed by the next candle closing above the second candle's close (live only on the trading day after the confirmation closes)
-  exit: price returns to the 20-day mean, or +12%, or 5 trading days max hold
+  exit: price overshoots the 20-day mean by mean_exit_z standard deviations (0.5 — let winners run past the mean; 0 = sell at the mean), or take-profit, stop, or max hold — values below
   z_entry: -2.0
   rsi_period: 2
   rsi_entry: 10
   mean_period: 20
+  mean_exit_z: 0.5
   take_profit_pct: 8.1
   max_hold_days: 20
   homing_pigeon_enabled: true

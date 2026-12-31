@@ -66,8 +66,11 @@ import {
  * - Exits (checked every tick in market hours, in this order): stop
  *   loss at entry × (1 − 5%); the 5-trading-day max hold (Mon–Fri
  *   days strictly after the entry date);
- *   +12% gain at entry × 1.12 (v45 default; was +7% in v35, +4% before); reversion complete when the latest price
- *   reaches the current 20-day mean of completed closes.
+ *   +12% gain at entry × 1.12 (v45 default; was +7% in v35, +4% before); reversion complete when the live
+ *   z-score (same mean/SD window as entry) reaches mean_exit_z
+ *   (v52 panel param; default 0 = price reaches the current 20-day
+ *   mean of completed closes, exactly the pre-v52 behavior; the User
+ *   set 0.5 so winners overshoot the mean before selling).
  *
  * PHASE 6 AMENDMENT (Keith, 2026-11-04 — "we are not trying to build
  * a day trading bot here"): live evidence on 2026-11-04 showed the
@@ -197,6 +200,8 @@ interface SnapbackParams {
   rsiPeriod: number;
   rsiEntry: number;
   meanPeriod: number;
+  /** Mean-exit overshoot threshold in z units (v52); 0 = sell at the mean. */
+  meanExitZ: number;
   takeProfitPct: number;
   maxHoldDays: number;
   homingPigeonEnabled: boolean;
@@ -244,6 +249,7 @@ export function startSnapbackTrader(
     rsiPeriod: Number(p.rsi_period),
     rsiEntry: Number(p.rsi_entry),
     meanPeriod: Number(p.mean_period),
+    meanExitZ: Number(p.mean_exit_z),
     takeProfitPct: Number(p.take_profit_pct),
     maxHoldDays: Number(p.max_hold_days),
     homingPigeonEnabled: p.homing_pigeon_enabled === true,
@@ -431,7 +437,7 @@ export function startSnapbackTrader(
     `params snapshot: allocation ${money(params.allocationUsd)}, universe ${params.universe.length} symbols, trend filter price > ${TREND_PERIOD}DMA, ` +
     `entry z < ${params.zEntry} on the ${params.meanPeriod}-day mean (population SD) or RSI(${params.rsiPeriod}) < ${params.rsiEntry} or a confirmed homing pigeon ` +
     `(two black daily candles, small body inside the long body, confirmed by the next close above), ` +
-    `exits at the ${params.meanPeriod}-day mean (only when entered below it) / +${params.takeProfitPct}% / stop ${params.stopLossPct}% / ${params.maxHoldDays} trading days max hold, no same-day re-entry after an exit, ` +
+    `exits at z ≥ ${params.meanExitZ} vs the ${params.meanPeriod}-day mean (only when entered below it) / +${params.takeProfitPct}% / stop ${params.stopLossPct}% / ${params.maxHoldDays} trading days max hold, no same-day re-entry after an exit, ` +
     `max_position_pct ${params.maxPositionPct}, min_notional ${money(params.minNotional)}, max_positions ${params.maxPositions}, daily_loss_cap ${params.maxDailyLossPct}%`;
 
   let haltCancelHandled = false;
@@ -786,15 +792,27 @@ export function startSnapbackTrader(
       } else if (
         stretch !== null &&
         entry.entryBelowMean === true &&
-        price >= stretch.mean20
+        // v52: mean-exit overshoot — sell when the live z-score
+        // (same mean/SD window as entry) reaches mean_exit_z.
+        // Default 0 reproduces the pre-v52 "price ≥ mean" exactly
+        // (z ≥ 0 ⟺ price ≥ mean when SD > 0); the SD = 0 fallback
+        // keeps that identity when z is undefined. A positive
+        // threshold holds through the mean and sells the overshoot.
+        (stretch.z !== null
+          ? stretch.z >= params.meanExitZ
+          : params.meanExitZ <= 0 && price >= stretch.mean20)
       ) {
         // Phase 6: the reversion exit exists to sell the recovery of
         // a dip bought BELOW the mean. A position entered at/above
         // the mean never takes this leg — price ≥ mean was already
         // true at its entry, which is what churned TSLA on 2026-11-04.
-        trigger = `reversion to the ${params.meanPeriod}-day mean`;
+        trigger =
+          params.meanExitZ === 0
+            ? `reversion to the ${params.meanPeriod}-day mean`
+            : `reversion overshoot (z ≥ ${params.meanExitZ})`;
         why =
-          `${symbol} @ ${money(price)} has returned to its ${params.meanPeriod}-day mean ${money(stretch.mean20)} ` +
+          `${symbol} @ ${money(price)} has ${params.meanExitZ === 0 ? "returned to" : "overshot"} its ${params.meanPeriod}-day mean ${money(stretch.mean20)}` +
+          `${stretch.z !== null ? ` (z ${stretch.z >= 0 ? "+" : ""}${stretch.z.toFixed(2)})` : ""} ` +
           `(entry ${money(entry.entryPrice)}, ${(((price - entry.entryPrice) / entry.entryPrice) * 100).toFixed(1)}% vs entry) after ${daysHeld} trading day(s)`;
       }
       if (trigger !== null) {

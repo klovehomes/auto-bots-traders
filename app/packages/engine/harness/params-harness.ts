@@ -80,6 +80,15 @@ function main(): void {
     (s) => s.key === "take_profit_pct",
   );
   check("snapback: take profit default is 12%", snapTp?.default === 12);
+  const snapMeanExitZ = botParamSchema("snapback")?.find(
+    (s) => s.key === "mean_exit_z",
+  );
+  check(
+    "snapback: mean_exit_z default 0 (sell at the mean), rules/Strategy",
+    snapMeanExitZ?.default === 0 &&
+      snapMeanExitZ?.section === "rules" &&
+      snapMeanExitZ?.group === "Strategy",
+  );
 
   console.log("— readBotParams fallbacks —");
   const empty = readBotParams({ codename: "snapback", risk: {}, rules: {} });
@@ -166,6 +175,12 @@ function main(): void {
     "valid update accepted",
     validateParamValues("snapback", { take_profit_pct: 15 }, current).ok,
   );
+  check(
+    "mean_exit_z 0.5 accepted, out-of-range rejected",
+    validateParamValues("snapback", { mean_exit_z: 0.5 }, current).ok &&
+      !validateParamValues("snapback", { mean_exit_z: 3.5 }, current).ok &&
+      !validateParamValues("snapback", { mean_exit_z: -1.5 }, current).ok,
+  );
 
   console.log("— risk direction —");
   const schema = botParamSchema("snapback")!;
@@ -225,11 +240,25 @@ function main(): void {
   }
   check("write of halted key rejected", rejected);
 
+  // mean_exit_z round-trips through the write path into rules:.
+  const meanExitWritten = writeParamsToDisk(botsDir, "snapback", {
+    values: { mean_exit_z: 0.5 },
+  });
+  check(
+    "mean_exit_z writes to rules: and reads back 0.5",
+    meanExitWritten.values.mean_exit_z === 0.5 &&
+      readFileSync(join(botsDir, "snapback.md"), "utf8").includes(
+        "mean_exit_z: 0.5",
+      ) &&
+      readParamsFromDisk(botsDir, "snapback")?.values.mean_exit_z === 0.5,
+  );
+
   const reset = writeParamsToDisk(botsDir, "snapback", { reset: true });
   check(
     "reset restores defaults",
     reset.values.take_profit_pct === 12 &&
       reset.values.max_position_pct === 20 &&
+      reset.values.mean_exit_z === 0 &&
       reset.values.homing_pigeon_enabled === true,
   );
 

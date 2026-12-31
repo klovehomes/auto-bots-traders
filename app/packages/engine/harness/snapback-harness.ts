@@ -33,6 +33,10 @@
  *      fires a buy with the pigeon leg alone (z and RSI quiet); an
  *      unconfirmed pattern does NOT fire; a confirmed pattern below
  *      the 200DMA is trend-blocked
+ *  15. v52 mean_exit_z overshoot: default 0 exits at the mean (S6);
+ *      0.5 holds through the mean and exits on the overshoot;
+ *      take-profit and max-hold still preempt the mean leg, and the
+ *      stop still fires with the param set
  *
  * Run: npx tsx harness/snapback-harness.ts   (from packages/engine)
  * Exit code 0 = all checks passed.
@@ -181,6 +185,13 @@ const trendBlockCloses = [...flat(100, 239), 97];
  * $100.50 completes the reversion while staying under entry × 1.12.
  */
 const shallowCloses = [...flat(80, 220), ...flat(100, 19), 99];
+/**
+ * Overshoot name (S15): base at $80, last 20 closes 10 × $96 +
+ * 10 × $104 (mean $100, pop SD $4, 200DMA ≈ $81.7). Live $91 gives
+ * z = −2.25 (entry, 21 shares); $100.50 is above the mean at
+ * z = +0.125; $102.10 reaches z = +0.525.
+ */
+const overshootCloses = [...flat(80, 220), ...flat(96, 10), ...flat(104, 10)];
 /**
  * Expensive name for the position-cap gate: base $2,000, last 20
  * closes 19 × $2,500 + $2,125 (mean $2,481.25, SD ≈ $81.73, 200DMA
@@ -417,6 +428,8 @@ interface Scenario {
 function boot(opts: {
   seedState?: Record<string, unknown>;
   statePath?: string;
+  /** rules: frontmatter overrides (panel params) for this scenario. */
+  rules?: Record<string, unknown>;
   setup?: (broker: FakeBroker, control: FakeControl) => void;
 } = {}): Scenario {
   const dir = mkdtempSync(join(tmpdir(), "snapback-harness-"));
@@ -430,7 +443,7 @@ function boot(opts: {
   const events: FleetEvent[] = [];
   let current = new Date(T0);
   startSnapbackTrader(
-    snapbackBot,
+    { ...snapbackBot, rules: { ...opts.rules } },
     broker,
     async (e) => {
       events.push(e);
@@ -1075,6 +1088,96 @@ async function main(): Promise<void> {
       !s.events.some((e) => e.type === "open") &&
       !!blocked && blocked.reason.includes("homing pigeon"),
       blocked?.reason);
+  }
+
+  console.log("— S15: v52 mean_exit_z overshoot —");
+  {
+    // mean_exit_z 0.5 (take profit raised to isolate the mean leg):
+    // entry $91 (z −2.25); $100.50 is above the $100 mean but only
+    // z +0.125 — must HOLD; $102.10 (z +0.525) exits on overshoot.
+    const s = boot({
+      rules: { mean_exit_z: 0.5, take_profit_pct: 50 },
+      setup: (b) => {
+        b.dailyBars.set("SPY", barsFromCloses(overshootCloses));
+        b.latestPrices.set("SPY", 91);
+      },
+    });
+    await until("overshoot entry", () => s.broker.createdOrders.length === 1);
+    check("overshoot setup: entry is 21 shares @ $91",
+      s.broker.createdOrders[0]?.qty === 21);
+    s.broker.latestPrices.set("SPY", 100.5);
+    await sleep(450);
+    check("mean_exit_z 0.5: above the mean (z +0.125) does NOT exit",
+      !s.events.some((e) => e.type === "close") &&
+      !s.broker.createdOrders.some((o) => o.side === "sell") &&
+      entriesOf(s.statePath).SPY?.qty === 21);
+    s.broker.latestPrices.set("SPY", 102.1);
+    await until("overshoot close", () =>
+      s.events.some((e) => e.type === "close" && e.symbol === "SPY"));
+    const close = s.events.find((e) => e.type === "close");
+    check("mean_exit_z 0.5: z +0.525 exits on overshoot, pnl +$233.10",
+      close?.pnl === 233.1 && close.reason.includes("overshoot") &&
+      close.reason.includes("z ≥ 0.5"),
+      `pnl=${close?.pnl} reason=${close?.reason}`);
+  }
+  {
+    // Take profit preempts: default +12% target $101.92 is crossed
+    // in the same move that reaches z +0.625 — TP leg wins by order.
+    const s = boot({
+      rules: { mean_exit_z: 0.5 },
+      setup: (b) => {
+        b.dailyBars.set("SPY", barsFromCloses(overshootCloses));
+        b.latestPrices.set("SPY", 91);
+      },
+    });
+    await until("tp-preempt entry", () => s.broker.createdOrders.length === 1);
+    s.broker.latestPrices.set("SPY", 102.5);
+    await until("tp-preempt close", () =>
+      s.events.some((e) => e.type === "close" && e.symbol === "SPY"));
+    const close = s.events.find((e) => e.type === "close");
+    check("mean_exit_z 0.5: take profit preempts the mean leg",
+      !!close && close.reason.includes("take profit") &&
+      !close.reason.includes("overshoot"),
+      close?.reason);
+  }
+  {
+    // Max hold preempts: at 20+ trading days the overshoot price
+    // exits as max hold, not reversion (TP raised to isolate).
+    const s = boot({
+      rules: { mean_exit_z: 0.5, take_profit_pct: 50 },
+      setup: (b) => {
+        b.dailyBars.set("SPY", barsFromCloses(overshootCloses));
+        b.latestPrices.set("SPY", 91);
+      },
+    });
+    await until("hold-preempt entry", () => s.broker.createdOrders.length === 1);
+    s.setNow(new Date("2026-12-03T15:00:00Z"));
+    s.broker.latestPrices.set("SPY", 102.1);
+    await until("hold-preempt close", () =>
+      s.events.some((e) => e.type === "close" && e.symbol === "SPY"));
+    const close = s.events.find((e) => e.type === "close");
+    check("mean_exit_z 0.5: max hold preempts the mean leg",
+      !!close && close.reason.includes("max hold") &&
+      !close.reason.includes("overshoot"),
+      close?.reason);
+  }
+  {
+    // Stop still fires with the param set: $86 ≤ $86.45 stop.
+    const s = boot({
+      rules: { mean_exit_z: 0.5 },
+      setup: (b) => {
+        b.dailyBars.set("SPY", barsFromCloses(overshootCloses));
+        b.latestPrices.set("SPY", 91);
+      },
+    });
+    await until("stop entry", () => s.broker.createdOrders.length === 1);
+    s.broker.latestPrices.set("SPY", 86);
+    await until("stop close", () =>
+      s.events.some((e) => e.type === "close" && e.symbol === "SPY"));
+    const close = s.events.find((e) => e.type === "close");
+    check("mean_exit_z 0.5: stop loss still fires, pnl −$105.00",
+      close?.pnl === -105 && close.reason.includes("stop loss"),
+      `pnl=${close?.pnl} reason=${close?.reason}`);
   }
 
   console.log(
