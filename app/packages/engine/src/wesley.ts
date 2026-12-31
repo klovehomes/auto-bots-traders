@@ -7,6 +7,11 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 import { readBotParams, type BotConfig, type FleetEvent } from "@fleet/shared";
+import {
+  allocationCeilingVerdict,
+  allocationSizingEquity,
+  explicitAllocationUsd,
+} from "./allocation.js";
 import type {
   AlpacaClientLike,
   AlpacaOrder,
@@ -15,6 +20,12 @@ import type {
 } from "./alpaca.js";
 import type { PaperControl } from "./paper.js";
 import { addDays, parseOccSymbol } from "./vega.js";
+import {
+  duplicateEntryVerdict,
+  isRegularMarketHoursET,
+  recordPlacedOrder,
+  type OrderLedger,
+} from "./guard.js";
 
 /**
  * PHASE 12 (v21) — Wesley on the Alpaca PAPER account: the income wheel.
@@ -149,10 +160,14 @@ interface WesleyState {
   shares: Record<string, ShareBlock>;
   pending: PendingWesleyOrder[];
   lastEvalDate: string | null;
+  /** v50 duplicate-entry ledger: "<underlying>|open-<kind>" → ET date. */
+  orderLedger: OrderLedger;
   decisionCounter: number;
 }
 
 interface WesleyParams {
+  /** Per-bot dollar allocation (v49); schema default $10,000. */
+  allocationUsd: number;
   universe: string[];
   priceMin: number;
   priceMax: number;
@@ -288,6 +303,7 @@ export function startWesleyTrader(
   // v45: adjustable params from the shared schema.
   const p = readBotParams(bot);
   const params: WesleyParams = {
+    allocationUsd: Number(p.allocation_usd),
     universe: (bot.candidate_pool ?? bot.watchlist_examples ?? []).filter(
       (v): v is string => typeof v === "string",
     ),
@@ -315,15 +331,21 @@ export function startWesleyTrader(
     "data/paper-wesley-state.json";
   const tickMs = deps.tickMs ?? TICK_MS;
 
+  // v49 allocation: explicit allocation_usd is authoritative for
+  // the book size; absent, legacy seed/re-seed behavior applies.
+  const explicitAllocation = explicitAllocationUsd(bot);
+  const seedCapital = explicitAllocation ?? STARTING_CAPITAL;
+
   const freshState = (): WesleyState => ({
-    startCapital: STARTING_CAPITAL,
-    cash: STARTING_CAPITAL,
+    startCapital: seedCapital,
+    cash: seedCapital,
     realizedTotal: 0,
     realizedByDay: {},
     shorts: {},
     shares: {},
     pending: [],
     lastEvalDate: null,
+    orderLedger: {},
     decisionCounter: 0,
   });
 
@@ -362,7 +384,29 @@ export function startWesleyTrader(
   // Boot re-seed, same rule as the other runners: an untouched book
   // seeded at the legacy $5,000 follows the fleet-wide doubling; a
   // touched book keeps its start (see paper.ts / vega.ts).
-  if (persistedRaw !== null && state.startCapital !== STARTING_CAPITAL) {
+  if (
+    explicitAllocation !== null &&
+    persistedRaw !== null &&
+    state.startCapital !== explicitAllocation
+  ) {
+    // Allocation change on an existing book: base moves and cash
+    // adjusts by the same delta (cash = allocation + realized −
+    // deployed, so the identity survives the resize); shorts,
+    // shares and pending orders are preserved. Cutting below the
+    // reserved/deployed amount makes spendable cash negative and
+    // blocks new puts via the ceiling — nothing is force-closed.
+    const from = state.startCapital;
+    state.cash = round2(state.cash + (explicitAllocation - from));
+    state.startCapital = explicitAllocation;
+    console.log(
+      `[wesley] ${bot.name}: allocation applied ${money(from)} → ${money(explicitAllocation)} (book base resized, cash adjusted by the delta to ${money(state.cash)}; realized ${money(state.realizedTotal)}, ${Object.keys(state.shorts).length} short(s), ${Object.keys(state.shares).length} share block(s) and pending orders preserved)`,
+    );
+    save();
+  } else if (
+    explicitAllocation === null &&
+    persistedRaw !== null &&
+    state.startCapital !== STARTING_CAPITAL
+  ) {
     const untouched =
       state.realizedTotal === 0 &&
       Object.values(state.realizedByDay).every((v) => v === 0) &&
@@ -384,12 +428,29 @@ export function startWesleyTrader(
   }
 
   const bookEquity = (): number => state.startCapital + state.realizedTotal;
+  /** %-of-book sizing base: capped at an explicit allocation (v49). */
+  const sizingEquity = (): number =>
+    allocationSizingEquity(bookEquity(), explicitAllocation);
   /** Cash locked behind open cash-secured puts. */
   const reservedCash = (): number =>
     Object.values(state.shorts)
       .filter((s) => s.kind === "put")
       .reduce((sum, s) => sum + s.strike * 100 * s.qty, 0);
   const spendableCash = (): number => round2(state.cash - reservedCash());
+  /**
+   * Capital deployed at cost: cash secured behind open puts, share
+   * blocks at cost basis, and pending put entries about to secure
+   * cash. The allocation ceiling is measured against this.
+   */
+  const deployedCapital = (): number =>
+    reservedCash() +
+    Object.values(state.shares).reduce(
+      (sum, b) => sum + b.costBasis * b.qty,
+      0,
+    ) +
+    state.pending
+      .filter((o) => o.kind === "open-short" && o.optionKind === "put")
+      .reduce((sum, o) => sum + o.strike * 100 * o.qty, 0);
   const realizedToday = (): number => state.realizedByDay[etDate(now())] ?? 0;
   const addRealized = (pnl: number): void => {
     const day = etDate(now());
@@ -400,7 +461,7 @@ export function startWesleyTrader(
     Object.keys(state.shorts).length + Object.keys(state.shares).length;
 
   const emit = (
-    partial: Omit<FleetEvent, "bot" | "decision_id" | "ts">,
+    partial: Omit<FleetEvent, "bot" | "decision_id" | "ts"> & { ts?: string },
     decisionId?: string,
   ): string => {
     let id = decisionId;
@@ -412,7 +473,7 @@ export function startWesleyTrader(
       ...partial,
       bot: bot.name,
       decision_id: id,
-      ts: now().toISOString(),
+      ts: partial.ts ?? now().toISOString(),
     };
     console.log(
       `[wesley] ${event.bot} ${event.type} ${event.symbol ?? ""} ${event.side ?? ""} ` +
@@ -424,7 +485,7 @@ export function startWesleyTrader(
   };
 
   const paramsSnapshot = (): string =>
-    `params snapshot: underlyings $${params.priceMin}–$${params.priceMax}, strikes ${params.otmMinPct}–${params.otmMaxPct}% OTM, ` +
+    `params snapshot: allocation ${money(params.allocationUsd)}, underlyings $${params.priceMin}–$${params.priceMax}, strikes ${params.otmMinPct}–${params.otmMaxPct}% OTM, ` +
     `delta ${params.deltaMin}–${params.deltaMax}, OI ≥ ${params.oiMin}, spread ≤ ${params.spreadMaxPct}% of mid, premium floor ${params.premiumFloorPct}%, ` +
     `weekly ${WEEKLY_MIN_DAYS}–${WEEKLY_MAX_DAYS}d / monthly ${MONTHLY_MIN_DAYS}–${MONTHLY_MAX_DAYS}d cycles, ` +
     `early exit at ${params.earlyExitFraction * 100}% of premium (under ${params.earlyExitAgeDays} days old) / ${params.earlyExitFractionAged * 100}% of premium (${params.earlyExitAgeDays}+ days old, up ≥80%), defense at ${params.defenseMultiple}× premium, ` +
@@ -480,6 +541,7 @@ export function startWesleyTrader(
         qty: filledQty,
         price: round2(premium),
         pnl: null,
+        ts: order.filledAt ?? undefined,
         reason:
           `PAPER · sold to open ${filledQty} × ${p.contractSymbol} @ ${money(premium)} — collected ${money(premium * 100 * filledQty)} premium` +
           (p.optionKind === "put"
@@ -509,6 +571,7 @@ export function startWesleyTrader(
         qty,
         price: round2(paid),
         pnl,
+        ts: order.filledAt ?? undefined,
         reason: `PAPER · bought back ${qty} × ${p.contractSymbol} @ ${money(paid)} — ${p.trigger ?? "exit"}; collected ${money(entryPremium)} at open, realized ${money(pnl)}`,
       },
       p.decisionId,
@@ -939,7 +1002,7 @@ export function startWesleyTrader(
     let qty: number;
     if (direction === "put") {
       const perContract = contract.strike * 100;
-      const bookCap = Math.floor((bookEquity() * (params.maxPositionPct / 100)) / perContract);
+      const bookCap = Math.floor((sizingEquity() * (params.maxPositionPct / 100)) / perContract);
       const cashCap = Math.floor(spendableCash() / perContract);
       qty = Math.max(0, Math.min(bookCap, cashCap));
     } else {
@@ -954,9 +1017,25 @@ export function startWesleyTrader(
     // position — it must not count itself against the max-positions cap.
     const effectivePositions =
       direction === "call" ? positionCount() - 1 : positionCount();
+    const ceilingVerdict =
+      direction === "put" && qty >= 1
+        ? allocationCeilingVerdict(
+            deployedCapital(),
+            contract.strike * 100 * qty,
+            explicitAllocation,
+            money,
+          )
+        : null;
     let verdict: string | null = null;
-    if (dailyCapHit) {
+    const duplicateVerdict = duplicateEntryVerdict(
+      state.orderLedger, underlying, `open-${direction}`, today,
+    );
+    if (duplicateVerdict !== null) {
+      verdict = duplicateVerdict;
+    } else if (dailyCapHit) {
       verdict = `daily loss cap hit — realized ${money(realizedToday())} today vs cap ${money(-((params.maxDailyLossPct / 100) * state.startCapital))}`;
+    } else if (ceilingVerdict !== null) {
+      verdict = ceilingVerdict;
     } else if (effectivePositions >= params.maxPositions) {
       verdict = `max positions reached (${positionCount()}/${params.maxPositions})`;
     } else if (
@@ -1010,6 +1089,7 @@ export function startWesleyTrader(
       timeInForce: "day",
       limitPrice: round2(mid),
     });
+    recordPlacedOrder(state.orderLedger, underlying, `open-${direction}`, today);
     state.pending.push({
       orderId: order.id,
       contractSymbol: contract.symbol,
@@ -1076,7 +1156,6 @@ export function startWesleyTrader(
       else if (r === "rejected") rejected += 1;
       else noTrade += 1;
     }
-    state.lastEvalDate = etDate(now());
     save();
     console.log(
       `[wesley] ${bot.name}: daily evaluation complete (PAPER) — ${entered} entries submitted, ` +
@@ -1265,7 +1344,7 @@ export function startWesleyTrader(
         save();
         control.noteResetApplied?.(pendingReset.id, bot.codename);
         console.log(
-          `[wesley] ${bot.name}: DATA RESET applied — book wiped back to the $${STARTING_CAPITAL} start; app positions erased (broker-side positions untouched, now untracked)`,
+          `[wesley] ${bot.name}: DATA RESET applied — book wiped back to the ${money(seedCapital)} allocation start; app positions erased (broker-side positions untouched, now untracked)`,
         );
         return;
       }
@@ -1288,10 +1367,15 @@ export function startWesleyTrader(
       }
 
       const clock = await client.getClock();
-      if (clock.isOpen) {
+      // v50: broker clock AND regular ET hours — no new order
+      // placement after hours, whatever either source claims alone.
+      if (clock.isOpen && isRegularMarketHoursET(now())) {
         await managePositions();
         // Evaluate daily (his .md schedule), during market hours.
         if (state.lastEvalDate !== etDate(now())) {
+          // v50 stamp-then-run (see guard.ts).
+          state.lastEvalDate = etDate(now());
+          save();
           await evaluate();
         }
       } else {

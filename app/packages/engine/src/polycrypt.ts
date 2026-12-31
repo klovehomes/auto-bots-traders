@@ -7,6 +7,11 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 import { readBotParams, type BotConfig, type FleetEvent } from "@fleet/shared";
+import {
+  allocationCeilingVerdict,
+  allocationSizingEquity,
+  explicitAllocationUsd,
+} from "./allocation.js";
 import type { AlpacaClientLike, AlpacaOrder } from "./alpaca.js";
 import type { KalshiClientLike, KalshiMarket } from "./kalshi.js";
 import type { PaperControl } from "./paper.js";
@@ -412,6 +417,7 @@ export function startPolyCryptTrader(
   // v45: adjustable params from the shared schema.
   const p = readBotParams(bot);
   const params = {
+    allocationUsd: Number(p.allocation_usd),
     predictionMaxPositionPct: Number(p.prediction_max_position_pct),
     cryptoMaxPositionPct: Number(p.crypto_max_position_pct),
     predictionMaxPositions: Number(p.prediction_max_positions),
@@ -435,8 +441,14 @@ export function startPolyCryptTrader(
     "data/paper-polycrypt-state.json";
   const tickMs = deps.tickMs ?? TICK_MS;
 
+  // v49 allocation: explicit allocation_usd is authoritative for
+  // the book size (sleeves split it 50/50); absent, legacy
+  // seed/re-seed behavior applies.
+  const explicitAllocation = explicitAllocationUsd(bot);
+  const seedCapital = explicitAllocation ?? STARTING_CAPITAL;
+
   const freshState = (): PolyCryptState => ({
-    startCapital: STARTING_CAPITAL,
+    startCapital: seedCapital,
     cryptoRealized: 0,
     kalshiRealized: 0,
     realizedByDay: {},
@@ -482,7 +494,25 @@ export function startPolyCryptTrader(
     }
   };
 
-  if (persistedRaw !== null && state.startCapital !== STARTING_CAPITAL) {
+  if (
+    explicitAllocation !== null &&
+    persistedRaw !== null &&
+    state.startCapital !== explicitAllocation
+  ) {
+    // Allocation change on an existing book: base moves, realized
+    // PnL / positions / pending orders preserved; over-allocation
+    // blocks new entries via the ceiling, never force-sells.
+    const from = state.startCapital;
+    state.startCapital = explicitAllocation;
+    console.log(
+      `[polycrypt] ${bot.name}: allocation applied ${money(from)} → ${money(explicitAllocation)} (book base resized; crypto realized ${money(state.cryptoRealized)}, kalshi realized ${money(state.kalshiRealized)}, ${Object.keys(state.crypto).length} crypto + ${Object.keys(state.kalshi).length} prediction position(s) and pending orders preserved)`,
+    );
+    save();
+  } else if (
+    explicitAllocation === null &&
+    persistedRaw !== null &&
+    state.startCapital !== STARTING_CAPITAL
+  ) {
     const untouched =
       state.cryptoRealized === 0 &&
       state.kalshiRealized === 0 &&
@@ -506,6 +536,36 @@ export function startPolyCryptTrader(
   const sleeveEquity = (sleeve: "crypto" | "kalshi"): number =>
     state.startCapital / 2 +
     (sleeve === "crypto" ? state.cryptoRealized : state.kalshiRealized);
+  /** %-of-book sizing base: capped at an explicit allocation (v49). */
+  const sizingEquity = (): number =>
+    allocationSizingEquity(bookEquity(), explicitAllocation);
+  /** Sleeve sizing base: capped at half an explicit allocation. */
+  const sizingSleeveEquity = (sleeve: "crypto" | "kalshi"): number =>
+    explicitAllocation === null
+      ? sleeveEquity(sleeve)
+      : Math.min(sleeveEquity(sleeve), explicitAllocation / 2);
+  /**
+   * Capital deployed at cost across both sleeves: open crypto and
+   * prediction positions plus pending entry orders. Pending crypto
+   * entries carry no fill price yet, so their quantity is valued
+   * at the entry decision's stored price when present, else 0 —
+   * the ceiling re-checks at every subsequent entry once filled.
+   */
+  const deployedCapital = (): number =>
+    Object.values(state.crypto).reduce(
+      (sum, pos) => sum + pos.qty * pos.entryPrice,
+      0,
+    ) +
+    Object.values(state.kalshi).reduce(
+      (sum, pos) => sum + pos.count * pos.entryPrice,
+      0,
+    ) +
+    state.pendingCrypto
+      .filter((o) => o.kind === "entry")
+      .reduce((sum, o) => sum + o.qty * (o.entryPrice ?? 0), 0) +
+    state.pendingKalshi
+      .filter((o) => o.kind === "entry")
+      .reduce((sum, o) => sum + o.count * o.price, 0);
   const realizedToday = (): number => state.realizedByDay[etDate(now())] ?? 0;
   const addRealized = (sleeve: "crypto" | "kalshi", pnl: number): void => {
     if (sleeve === "crypto") state.cryptoRealized = round2(state.cryptoRealized + pnl);
@@ -517,7 +577,7 @@ export function startPolyCryptTrader(
     realizedToday() <= -((params.maxDailyLossPct / 100) * state.startCapital);
 
   const emit = (
-    partial: Omit<FleetEvent, "bot" | "decision_id" | "ts">,
+    partial: Omit<FleetEvent, "bot" | "decision_id" | "ts"> & { ts?: string },
     decisionId?: string,
   ): string => {
     let id = decisionId;
@@ -529,7 +589,7 @@ export function startPolyCryptTrader(
       ...partial,
       bot: bot.name,
       decision_id: id,
-      ts: now().toISOString(),
+      ts: partial.ts ?? now().toISOString(),
     };
     console.log(
       `[polycrypt] ${event.bot} ${event.type} ${event.symbol ?? ""} ${event.side ?? ""} ` +
@@ -541,7 +601,7 @@ export function startPolyCryptTrader(
   };
 
   const paramsSnapshot = (): string =>
-    `params snapshot: 50/50 sleeves under one cap — crypto: Donchian(${params.donchianPeriod}) hourly breakout + volume/ATR confirmation, ` +
+    `params snapshot: allocation ${money(params.allocationUsd)}, 50/50 sleeves under one cap — crypto: Donchian(${params.donchianPeriod}) hourly breakout + volume/ATR confirmation, ` +
     `${params.trailAtrMultiple}× ATR(${ATR_PERIOD}) trailing stop, max ${params.cryptoMaxPositionPct}% per position, max ${params.cryptoMaxPositions} positions; ` +
     `prediction (Kalshi demo): edge ≥ ${params.edgeMinPoints}pts vs last-traded anchor, Kelly ${params.kellyFraction}×${params.kellyHaircut}, max ${params.predictionMaxPositionPct}% per position / ` +
     `${params.exposureCapPct}% per market, max ${params.predictionMaxPositions} positions, skip <24h to close; ` +
@@ -778,12 +838,20 @@ export function startPolyCryptTrader(
         verdict = `max crypto positions reached (${openCount}/${params.cryptoMaxPositions})`;
       }
       const target = Math.min(
-        (params.cryptoMaxPositionPct / 100) * bookEquity(),
-        sleeveEquity("crypto"),
+        (params.cryptoMaxPositionPct / 100) * sizingEquity(),
+        sizingSleeveEquity("crypto"),
       );
       const qty = roundQty(target / last.close);
       if (verdict === null && qty <= 0) {
         verdict = `position sizing rounds to zero at ${money(last.close)}`;
+      }
+      if (verdict === null) {
+        verdict = allocationCeilingVerdict(
+          deployedCapital(),
+          qty * last.close,
+          explicitAllocation,
+          money,
+        );
       }
       if (verdict !== null) {
         emit({
@@ -805,7 +873,7 @@ export function startPolyCryptTrader(
         price: round2(last.close),
         pnl: null,
         reason:
-          `PAPER · CRYPTO signal — ${signalText} · Risk Gate: APPROVED — ${params.cryptoMaxPositionPct}% of the ${money(bookEquity())} book capped by the crypto sleeve (${money(sleeveEquity("crypto"))}) → ${qty} × ${pair} ≈ ${money(qty * last.close)}; ` +
+          `PAPER · CRYPTO signal — ${signalText} · Risk Gate: APPROVED — ${params.cryptoMaxPositionPct}% of the ${money(sizingEquity())} book capped by the crypto sleeve (${money(sizingSleeveEquity("crypto"))}) → ${qty} × ${pair} ≈ ${money(qty * last.close)}; ` +
           `positions ${openCount}/${params.cryptoMaxPositions} · ${paramsSnapshot()} · order: market buy (gtc, crypto)`,
       });
       const order = await alpaca.createOrder({
@@ -1074,7 +1142,7 @@ export function startPolyCryptTrader(
       const openCount =
         Object.keys(state.kalshi).length +
         state.pendingKalshi.filter((p) => p.kind === "entry").length;
-      const count = kalshiOrderSize(edge, price, sleeveEquity("kalshi"), bookEquity(), {
+      const count = kalshiOrderSize(edge, price, sizingSleeveEquity("kalshi"), sizingEquity(), {
         kellyFraction: params.kellyFraction,
         kellyHaircut: params.kellyHaircut,
         maxPositionPct: params.predictionMaxPositionPct,
@@ -1090,6 +1158,21 @@ export function startPolyCryptTrader(
         vetoKind = "max-positions";
       } else if (count < 1) {
         verdict = `quarter-Kelly (halved) sizing rounds below one contract at ${pct(price)} (edge ${Math.round(edge * 100)}pts, sleeve ${money(sleeveEquity("kalshi"))})`;
+        vetoKind = "sizing";
+      } else if (
+        allocationCeilingVerdict(
+          deployedCapital(),
+          count * price,
+          explicitAllocation,
+          money,
+        ) !== null
+      ) {
+        verdict = allocationCeilingVerdict(
+          deployedCapital(),
+          count * price,
+          explicitAllocation,
+          money,
+        );
         vetoKind = "sizing";
       }
       const signalText =
@@ -1167,7 +1250,7 @@ export function startPolyCryptTrader(
       const openCount =
         Object.keys(state.kalshi).length +
         state.pendingKalshi.filter((p) => p.kind === "entry").length;
-      const count = kalshiCarryOrderSize(price, bookEquity(), params.predictionMaxPositionPct);
+      const count = kalshiCarryOrderSize(price, sizingEquity(), params.predictionMaxPositionPct);
       let verdict: string | null = null;
       let vetoKind: "daily-cap" | "max-positions" | "sizing" | null = null;
       if (dailyCapHit()) {
@@ -1178,6 +1261,21 @@ export function startPolyCryptTrader(
         vetoKind = "max-positions";
       } else if (count < 1) {
         verdict = `flat ${params.predictionMaxPositionPct}%-of-book cap sizing rounds below one contract at ${pct(price)} (book ${money(bookEquity())})`;
+        vetoKind = "sizing";
+      } else if (
+        allocationCeilingVerdict(
+          deployedCapital(),
+          count * price,
+          explicitAllocation,
+          money,
+        ) !== null
+      ) {
+        verdict = allocationCeilingVerdict(
+          deployedCapital(),
+          count * price,
+          explicitAllocation,
+          money,
+        );
         vetoKind = "sizing";
       }
       const daysToClose =
@@ -1475,7 +1573,7 @@ export function startPolyCryptTrader(
         save();
         control.noteResetApplied?.(pendingReset.id, bot.codename);
         console.log(
-          `[polycrypt] ${bot.name}: DATA RESET applied — book wiped back to the $${STARTING_CAPITAL} start; app positions erased (venue-side positions untouched, now untracked)`,
+          `[polycrypt] ${bot.name}: DATA RESET applied — book wiped back to the ${money(seedCapital)} allocation start; app positions erased (venue-side positions untouched, now untracked)`,
         );
         return;
       }
@@ -1502,18 +1600,23 @@ export function startPolyCryptTrader(
       await manageKalshi();
 
       // Crypto evaluates hourly, 24/7 (her markets never sleep).
+      // v50 stamp-then-run latches (see guard.ts): a throw mid-pass
+      // must not re-fire the pass and its orders next tick. No
+      // market-hours or same-day duplicate guard here — crypto and
+      // Kalshi trade 24/7 and entries are already refused while a
+      // position or pending order in the symbol exists.
       const hk = hourKey(now());
       if (state.lastCryptoHour !== hk) {
-        await evaluateCrypto();
         state.lastCryptoHour = hk;
         save();
+        await evaluateCrypto();
       }
       // Prediction scan every 30 minutes, 24/7.
       const sk = scanKey(now());
       if (state.lastKalshiScanKey !== sk) {
-        await scanKalshi();
         state.lastKalshiScanKey = sk;
         save();
+        await scanKalshi();
       }
     } catch (err) {
       console.error(

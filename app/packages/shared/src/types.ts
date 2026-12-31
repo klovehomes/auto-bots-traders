@@ -114,4 +114,11 @@ export interface FleetEvent {
    * can dedupe history vs live and merge without gaps or repeats.
    */
   seq?: number;
+  /**
+   * ISO-8601 time the API ingested the event (v48). Separate from
+   * `ts`, which is the event's own execution/decision time and is
+   * what the UI displays — a fill discovered after an engine restart
+   * keeps its real fill time in `ts`, never the restart stamp.
+   */
+  ingested_at?: string;
 }

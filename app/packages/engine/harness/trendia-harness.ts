@@ -61,6 +61,10 @@ import type { PaperControl } from "../src/paper.js";
 import type { PendingLiquidation } from "../src/control.js";
 import type { DailyBar } from "../src/indicators.js";
 import { readLatestScan, sessionsSinceTrade } from "../src/scan.js";
+import {
+  allocationCeilingVerdict,
+  explicitAllocationUsd,
+} from "../src/allocation.js";
 
 process.env.PAPER_TICK_MS = "20";
 const { startPaperTrader } = await import("../src/paper.js");
@@ -236,6 +240,8 @@ function boot(opts: {
   entryPrice: number;
   peak: number;
   lastClose: number;
+  /** v49: explicit allocation_usd in the bot file. */
+  allocationUsd?: number;
 }): Scenario {
   const dir = mkdtempSync(join(tmpdir(), "trendia-harness-"));
   const statePath = join(dir, "paper-trendia-state.json");
@@ -268,7 +274,14 @@ function boot(opts: {
   broker.dailyBars.set("SPY", barsEnding(100, 100));
   const events: FleetEvent[] = [];
   process.env.PAPER_STATE_PATH = statePath;
-  startPaperTrader(trendiaBot, broker, async (e) => {
+  const bot =
+    opts.allocationUsd === undefined
+      ? trendiaBot
+      : {
+          ...trendiaBot,
+          risk: { ...trendiaBot.risk, allocation_usd: opts.allocationUsd },
+        };
+  startPaperTrader(bot, broker, async (e) => {
     events.push(e);
   }, new FakeControl());
   return { broker, events, statePath };
@@ -333,6 +346,11 @@ function bootStall(opts: {
   held?: StallHeld[];
   /** Realized PnL booked today (ET) — a negative value trips the cap. */
   realizedToday?: number;
+  /** v49: explicit allocation_usd in the bot file. */
+  allocationUsd?: number;
+  /** Persisted book base before boot (allocation-change tests). */
+  startCapital?: number;
+  realizedTotal?: number;
 }): Scenario & { scanDir: string } {
   const dir = mkdtempSync(join(tmpdir(), "trendia-stall-"));
   const statePath = join(dir, "paper-trendia-state.json");
@@ -354,8 +372,8 @@ function bootStall(opts: {
     realizedByDay[etToday()] = opts.realizedToday;
   }
   writeFileSync(statePath, JSON.stringify({
-    startCapital: 10000,
-    realizedTotal: 0,
+    startCapital: opts.startCapital ?? 10000,
+    realizedTotal: opts.realizedTotal ?? 0,
     realizedByDay,
     entries,
     pendingEntries: [],
@@ -379,7 +397,14 @@ function bootStall(opts: {
   const events: FleetEvent[] = [];
   process.env.PAPER_STATE_PATH = statePath;
   process.env.TRENDIA_SCAN_DIR = scanDir;
-  startPaperTrader(trendiaBot, broker, async (e) => {
+  const bot =
+    opts.allocationUsd === undefined
+      ? trendiaBot
+      : {
+          ...trendiaBot,
+          risk: { ...trendiaBot.risk, allocation_usd: opts.allocationUsd },
+        };
+  startPaperTrader(bot, broker, async (e) => {
     events.push(e);
   }, new FakeControl());
   return { broker, events, statePath, scanDir };
@@ -590,6 +615,149 @@ async function main(): Promise<void> {
       s.events.some((e) => e.type === "signal" && e.reason.includes("ANTI-STALL") &&
         e.reason.includes("REJECTED") && e.reason.includes("daily loss cap hit")),
       s.events.map((e) => e.reason).join(" | "));
+  }
+
+  console.log("— A1: allocation helpers (explicit vs absent vs garbage) —");
+  {
+    check("absent allocation_usd → null (legacy book behavior)",
+      explicitAllocationUsd(trendiaBot) === null);
+    check("explicit allocation_usd 1000 → 1000",
+      explicitAllocationUsd({
+        ...trendiaBot,
+        risk: { ...trendiaBot.risk, allocation_usd: 1000 },
+      }) === 1000);
+    check("garbage allocation_usd → null (never resizes a live book)",
+      explicitAllocationUsd({
+        ...trendiaBot,
+        risk: { ...trendiaBot.risk, allocation_usd: "banana" },
+      }) === null);
+    const fmt = (n: number): string => `$${n.toFixed(2)}`;
+    check("ceiling: 900 deployed + 190 new > 1000 allocation → verdict",
+      allocationCeilingVerdict(900, 190, 1000, fmt) !== null);
+    check("ceiling: 800 deployed + 190 new ≤ 1000 allocation → fits",
+      allocationCeilingVerdict(800, 190, 1000, fmt) === null);
+    check("ceiling: no explicit allocation → never blocks (legacy)",
+      allocationCeilingVerdict(99999, 99999, null, fmt) === null);
+  }
+
+  console.log("— A2: allocation $1,000 scales anti-stall sizing (20% = $200) —");
+  {
+    const s = bootStall({
+      lastTradeDate: "2026-11-04",
+      scanStocks: [
+        { ticker: "GE", day_pct: 3.41 },
+        { ticker: "PLTR", day_pct: 2.16 },
+        { ticker: "RTX", day_pct: 1.0 },
+      ],
+      allocationUsd: 1000,
+    });
+    await sleep(900);
+    const ge = s.events.find((e) => e.type === "signal" && e.symbol === "GE");
+    check("GE ($350) rejected: one share exceeds the $200 position cap",
+      !!ge && ge.reason.includes("REJECTED") && ge.reason.includes("$200.00"),
+      ge?.reason);
+    const buys = s.events.filter(
+      (e) => e.type === "signal" && e.reason.includes("ANTI-STALL ENTRY"),
+    );
+    check("stall-buys sized ≤ $200 each (PLTR 1 @ $190, RTX 1 @ $200)",
+      buys.length === 2 &&
+      buys.every((e) => (e.qty ?? 0) === 1) &&
+      buys.some((e) => e.symbol === "PLTR") &&
+      buys.some((e) => e.symbol === "RTX"),
+      JSON.stringify(buys.map((e) => [e.symbol, e.qty])));
+    const st = JSON.parse(readFileSync(s.statePath, "utf8")) as {
+      startCapital: number;
+    };
+    check("book base resized to the $1,000 allocation at boot",
+      st.startCapital === 1000, `startCapital=${st.startCapital}`);
+  }
+
+  console.log("— A3: daily loss cap scales off the $1,000 allocation —");
+  {
+    // Cap = 1.5% of $1,000 = $15; realized -$20 today trips it.
+    // On the legacy $10,000 book the cap would be $150 and pass.
+    const s = bootStall({
+      lastTradeDate: "2026-11-04",
+      scanStocks: [{ ticker: "PLTR", day_pct: 2.16 }],
+      realizedToday: -20,
+      allocationUsd: 1000,
+    });
+    await sleep(900);
+    check("no orders: -$20 realized trips the $15 allocation-scaled cap",
+      s.broker.createdOrders.length === 0 &&
+      s.events.some((e) => e.reason.includes("daily loss cap hit") &&
+        e.reason.includes("cap $15.00")),
+      s.events.map((e) => e.reason).join(" | "));
+  }
+
+  console.log("— A4: deployed ceiling blocks entries beyond $1,000 —");
+  {
+    // $900 already deployed in AAPL; PLTR ($190) and RTX ($200)
+    // would both push deployed capital past the $1,000 allocation.
+    const s = bootStall({
+      lastTradeDate: "2026-11-04",
+      scanStocks: [
+        { ticker: "PLTR", day_pct: 2.16 },
+        { ticker: "RTX", day_pct: 1.0 },
+      ],
+      held: [{ symbol: "AAPL", qty: 9, entryPrice: 100, close: 100 }],
+      allocationUsd: 1000,
+    });
+    await sleep(900);
+    check("no buy orders past the allocation ceiling",
+      s.broker.createdOrders.filter((o) => o.side === "buy").length === 0,
+      JSON.stringify(s.broker.createdOrders));
+    check("rejections name the allocation ceiling",
+      s.events.filter((e) => e.reason.includes("allocation ceiling")).length >= 2,
+      s.events.map((e) => e.reason).join(" | "));
+    check("held AAPL untouched (no force-sell)",
+      entriesOf(s.statePath).AAPL !== undefined &&
+      !s.broker.closedSymbols.includes("AAPL"));
+  }
+
+  console.log("— A5: allocation cut below deployed preserves the book —");
+  {
+    // Live book seeded at $10,000 with $1,750 deployed and +$123
+    // realized; allocation now $1,000. Boot must resize the base
+    // only: position, realized PnL and pending state survive, no
+    // force-sell, and new entries are ceiling-blocked.
+    const s = bootStall({
+      lastTradeDate: "2026-11-04",
+      scanStocks: [{ ticker: "PLTR", day_pct: 2.16 }],
+      held: [{ symbol: "GE", qty: 5, entryPrice: 350, close: 350 }],
+      allocationUsd: 1000,
+      startCapital: 10000,
+      realizedTotal: 123,
+    });
+    await sleep(900);
+    const st = JSON.parse(readFileSync(s.statePath, "utf8")) as {
+      startCapital: number;
+      realizedTotal: number;
+      entries: Record<string, unknown>;
+    };
+    check("startCapital resized 10000 → 1000, realized +$123 preserved",
+      st.startCapital === 1000 && st.realizedTotal === 123,
+      JSON.stringify({ startCapital: st.startCapital, realizedTotal: st.realizedTotal }));
+    check("open GE position preserved, nothing force-sold",
+      st.entries.GE !== undefined && s.broker.closedSymbols.length === 0,
+      `closed=${JSON.stringify(s.broker.closedSymbols)}`);
+    check("new entry ceiling-blocked while over-allocated",
+      s.broker.createdOrders.filter((o) => o.side === "buy").length === 0 &&
+      s.events.some((e) => e.reason.includes("allocation ceiling")),
+      s.events.map((e) => e.reason).join(" | "));
+  }
+
+  console.log("— A6: exits are never blocked by the allocation —");
+  {
+    // $1,000 deployed (10 × $100) against a $1,000 allocation and
+    // the 50DMA exit triggers: the sell must still fire.
+    const s = boot({
+      entryPrice: 100, peak: 100, lastClose: 95, allocationUsd: 1000,
+    });
+    await until("exit close booked", () =>
+      s.events.some((e) => e.type === "close" && e.symbol === "AAPL"));
+    check("exit fired at full allocation deployment",
+      s.broker.closedSymbols.includes("AAPL"));
   }
 
   console.log(

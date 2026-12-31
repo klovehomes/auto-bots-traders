@@ -158,12 +158,34 @@ function isStoredEvent(value: unknown): value is StoredEvent {
   );
 }
 
+/**
+ * Natural dedupe key for a decision event (v48): identical content
+ * under the same decision is the same event re-emitted (engine
+ * restart re-polling a fill, reconcile re-adoption), never a second
+ * trade. `ts` is deliberately excluded — the re-emission carries a
+ * fresh stamp, which is exactly the artifact being removed. Events
+ * with no decision_id (boot markers, evaluation summaries) are never
+ * deduped: they legitimately repeat.
+ */
+export function eventDedupeKey(event: FleetEvent): string | null {
+  if (event.decision_id === null) return null;
+  return [
+    event.bot, event.decision_id, event.type, event.symbol ?? "",
+    event.side ?? "", event.qty ?? "", event.price ?? "",
+    event.pnl ?? "", event.reason,
+  ].join("|");
+}
+
 export class EventHistoryStore {
   private readonly path: string;
   private protectedDecisions: StoredEvent[] = [];
   private simDecisions: StoredEvent[] = [];
   private recent: StoredEvent[] = [];
   private nextSeq = 1;
+  /** Dedupe keys of every retained decision event (v48); rebuilt
+   *  from the persisted buckets at boot so idempotent ingest
+   *  survives API restarts. */
+  private dedupeKeys = new Set<string>();
   private dirty = false;
   private flushTimer: NodeJS.Timeout | null = null;
   /**
@@ -175,6 +197,14 @@ export class EventHistoryStore {
   constructor(path: string) {
     this.path = path;
     this.migrationReport = this.load();
+    for (const e of [
+      ...this.protectedDecisions,
+      ...this.simDecisions,
+      ...this.recent,
+    ]) {
+      const key = eventDedupeKey(e);
+      if (key !== null) this.dedupeKeys.add(key);
+    }
     this.flushTimer = setInterval(() => {
       if (this.dirty) this.flush();
     }, FLUSH_INTERVAL_MS);
@@ -315,12 +345,28 @@ export class EventHistoryStore {
   }
 
   /**
-   * Ingest one engine event: stamp the next sequence number, retain
+   * Ingest one engine event: stamp the next sequence number and
+   * ingested_at (the event's own ts is preserved untouched), retain
    * it under the three-class policy, and return the stamped event
    * (the exact object the caller broadcasts and history serves).
+   * Returns null when the event is an identical re-emission of an
+   * already-retained decision event (v48 idempotent ingest).
    */
-  append(event: FleetEvent): StoredEvent {
-    const stored: StoredEvent = { ...event, seq: this.nextSeq };
+  append(event: FleetEvent): StoredEvent | null {
+    const key = eventDedupeKey(event);
+    if (key !== null && this.dedupeKeys.has(key)) {
+      // Re-emission of an already-recorded decision event (engine
+      // restart artifact): no duplicate record, no broadcast, no
+      // report double-count. The original record — with its real
+      // execution ts — stands.
+      return null;
+    }
+    if (key !== null) this.dedupeKeys.add(key);
+    const stored: StoredEvent = {
+      ...event,
+      seq: this.nextSeq,
+      ingested_at: new Date().toISOString(),
+    };
     this.nextSeq += 1;
     if (stored.decision_id !== null) {
       const bucket =
@@ -333,7 +379,10 @@ export class EventHistoryStore {
           : SIM_DECISION_CAP;
       bucket.push(stored);
       if (bucket.length > cap) {
-        bucket.splice(0, bucket.length - cap);
+        for (const evicted of bucket.splice(0, bucket.length - cap)) {
+          const k = eventDedupeKey(evicted);
+          if (k !== null) this.dedupeKeys.delete(k);
+        }
       }
       // Decision records are the point of this store: persist them
       // immediately rather than waiting for the background flusher.
@@ -366,6 +415,7 @@ export class EventHistoryStore {
     this.protectedDecisions = [];
     this.simDecisions = [];
     this.recent = [];
+    this.dedupeKeys.clear();
     this.nextSeq = 1;
     this.dirty = true;
     this.flush();

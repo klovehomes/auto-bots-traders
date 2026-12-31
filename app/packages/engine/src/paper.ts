@@ -15,10 +15,20 @@ import type {
 import type { ControlClient, PendingLiquidation } from "./control.js";
 import { priorHigh, rsiWilder, sma, type DailyBar } from "./indicators.js";
 import {
+  allocationCeilingVerdict,
+  allocationSizingEquity,
+  explicitAllocationUsd,
+} from "./allocation.js";
+import {
   ANTI_STALL_MIN_MCAP_B,
   readLatestScan,
   sessionsSinceTrade,
 } from "./scan.js";
+import {
+  duplicateEntryVerdict,
+  recordPlacedOrder,
+  type OrderLedger,
+} from "./guard.js";
 
 /**
  * PHASE 1 — Trendia on the Alpaca PAPER account with real market data.
@@ -53,10 +63,13 @@ import {
  *   position %, max positions, the daily loss cap, and the kill switch
  *   (halted = no order flow; pending orders cancelled; kill+liquidate
  *   closes this bot's positions and reports honestly).
- * - Money: Trendia trades a virtual $10,000 book (the decided paper
- *   allocation — $5,000 originally, doubled fleet-wide by Keith on
- *   2026-11-03) inside the shared paper account. Sizing and the loss
- *   cap are computed against the book, never the account's $100k.
+ * - Money: Trendia trades a virtual book inside the shared account.
+ *   The book is the User's per-bot allocation_usd when set (v49 —
+ *   Trendia is capped at $1,000 for live Schwab trading), else the
+ *   historical $10,000 paper allocation ($5,000 originally, doubled
+ *   fleet-wide 2026-11-03). Sizing and the loss cap are computed
+ *   against the book, never the account balance. See allocation.ts
+ *   for the exact change semantics.
  * - Schedule per the .md: evaluate on completed daily bars, entries fill
  *   at the next market open (time_in_force "opg").
  *
@@ -134,6 +147,8 @@ interface PaperState {
   pendingEntries: PendingEntry[];
   pendingExits: PendingExit[];
   lastEvalDate: string | null;
+  /** v50 duplicate-entry ledger: "<symbol>|<side>" → ET date placed. */
+  orderLedger: OrderLedger;
   decisionCounter: number;
   /**
    * ET date of the last EXECUTED trade (entry or exit fill), or null
@@ -145,6 +160,8 @@ interface PaperState {
 }
 
 interface TrendiaParams {
+  /** Per-bot dollar allocation (v49); schema default $10,000. */
+  allocationUsd: number;
   breakoutDays: number;
   rsiPeriod: number;
   rsiMin: number;
@@ -201,6 +218,7 @@ export function startPaperTrader(
   // (@fleet/shared params) — bot-file value when valid, else default.
   const p = readBotParams(bot);
   const params: TrendiaParams = {
+    allocationUsd: Number(p.allocation_usd),
     breakoutDays: Number(p.breakout_days),
     rsiPeriod: Number(p.rsi_period),
     rsiMin: Number(p.rsi_min),
@@ -227,14 +245,21 @@ export function startPaperTrader(
    */
   const scanDir = process.env.TRENDIA_SCAN_DIR ?? DEFAULT_SCAN_DIR;
 
+  // v49 allocation: an explicit allocation_usd in the bot file is
+  // authoritative for the book size; absent, the historical
+  // $10,000 seed and legacy re-seed rule apply unchanged.
+  const explicitAllocation = explicitAllocationUsd(bot);
+  const seedCapital = explicitAllocation ?? STARTING_CAPITAL;
+
   const freshState = (): PaperState => ({
-    startCapital: STARTING_CAPITAL,
+    startCapital: seedCapital,
     realizedTotal: 0,
     realizedByDay: {},
     entries: {},
     pendingEntries: [],
     pendingExits: [],
     lastEvalDate: null,
+    orderLedger: {},
     decisionCounter: 0,
     lastTradeDate: null,
   });
@@ -275,7 +300,27 @@ export function startPaperTrader(
   // book keeps its original start and logs the skip: resizing a book
   // with a track record would rewrite its percentages. Pending
   // unfilled entry orders do not block a re-seed and are left alone.
-  if (persistedRaw !== null && state.startCapital !== STARTING_CAPITAL) {
+  if (
+    explicitAllocation !== null &&
+    persistedRaw !== null &&
+    state.startCapital !== explicitAllocation
+  ) {
+    // Allocation change on an existing (possibly live) book: the
+    // book base moves to the allocation, realized PnL / positions /
+    // pending orders are preserved untouched. If deployed capital
+    // now exceeds the allocation, the gate blocks new entries
+    // until exits bring it back under — nothing is force-sold.
+    const from = state.startCapital;
+    state.startCapital = explicitAllocation;
+    console.log(
+      `[paper] ${bot.name}: allocation applied ${money(from)} → ${money(explicitAllocation)} (book base resized; realized ${money(state.realizedTotal)}, ${Object.keys(state.entries).length} open position(s) and pending orders preserved)`,
+    );
+    save();
+  } else if (
+    explicitAllocation === null &&
+    persistedRaw !== null &&
+    state.startCapital !== STARTING_CAPITAL
+  ) {
     const untouched =
       state.realizedTotal === 0 &&
       Object.values(state.realizedByDay).every((v) => v === 0) &&
@@ -296,10 +341,13 @@ export function startPaperTrader(
   }
 
   const bookEquity = (): number => state.startCapital + state.realizedTotal;
+  /** %-of-book sizing base: capped at an explicit allocation (v49). */
+  const sizingEquity = (): number =>
+    allocationSizingEquity(bookEquity(), explicitAllocation);
   const realizedToday = (): number => state.realizedByDay[etDate()] ?? 0;
 
   const emit = (
-    partial: Omit<FleetEvent, "bot" | "decision_id" | "ts">,
+    partial: Omit<FleetEvent, "bot" | "decision_id" | "ts"> & { ts?: string },
     decisionId?: string,
   ): string => {
     let id = decisionId;
@@ -311,7 +359,7 @@ export function startPaperTrader(
       ...partial,
       bot: bot.name,
       decision_id: id,
-      ts: new Date().toISOString(),
+      ts: partial.ts ?? new Date().toISOString(),
     };
     console.log(
       `[paper] ${event.bot} ${event.type} ${event.symbol ?? ""} ${event.side ?? ""} ` +
@@ -323,7 +371,7 @@ export function startPaperTrader(
   };
 
   const paramsSnapshot = (): string =>
-    `params snapshot: max_position_pct ${params.maxPositionPct}, min_notional ${money(params.minNotional)}, max_positions ${params.maxPositions}, ` +
+    `params snapshot: allocation ${money(params.allocationUsd)}, max_position_pct ${params.maxPositionPct}, min_notional ${money(params.minNotional)}, max_positions ${params.maxPositions}, ` +
     `exit_rule: sell only on a daily close more than ${params.exitBelow50dmaPct}% below the 50DMA (close < 50DMA × ${(1 - params.exitBelow50dmaPct / 100).toFixed(2)}), daily_loss_cap ${params.maxDailyLossPct}%, ` +
     `anti_stall: if no executed trade in ${params.antiStallDays} trading days, buy the top ${params.antiStallTopN} movers of the latest $${ANTI_STALL_MIN_MCAP_B}B four-category scan, each up to ${params.maxPositionPct}% of book — the stall-buy overrides the SPY-regime gate`;
 
@@ -377,6 +425,7 @@ export function startPaperTrader(
           {
             type: "open", symbol: p.symbol, side: "buy", qty: order.filledQty,
             price: round2(order.filledAvgPrice), pnl: null,
+            ts: order.filledAt ?? undefined,
             reason: `PAPER · entry filled at market open @ ${money(order.filledAvgPrice)} — ${p.reason}`,
           },
           p.decisionId,
@@ -409,6 +458,7 @@ export function startPaperTrader(
           {
             type: "close", symbol: p.symbol, side: "sell", qty: p.qty,
             price: round2(order.filledAvgPrice), pnl,
+            ts: order.filledAt ?? undefined,
             reason: `PAPER · exit filled @ ${money(order.filledAvgPrice)} — ${p.trigger}`,
           },
           p.decisionId,
@@ -431,11 +481,22 @@ export function startPaperTrader(
   ): Promise<string> {
     const entry = state.entries[symbol];
     if (!entry) return "";
+    // v50: never stack a second exit order on a symbol whose exit is
+    // already working (the 2026-12-30 re-fire sold the same names
+    // every pass). A canceled/rejected exit leaves pendingExits via
+    // pollPending, so a legitimate re-trigger is never blocked.
+    if (state.pendingExits.some((p) => p.symbol === symbol)) {
+      console.warn(
+        `[paper] ${bot.name}: exit for ${symbol} skipped — an exit order is already pending (${trigger})`,
+      );
+      return "";
+    }
     const decisionId = emit({
       type: "signal", symbol, side: "sell", qty: entry.qty,
       price: round2(currentPrice), pnl: null, reason: decisionReason,
     });
     const order = await client.closePosition(symbol);
+    recordPlacedOrder(state.orderLedger, symbol, "sell", etDate());
     state.pendingExits.push({
       orderId: order.id, symbol, qty: entry.qty,
       entryPrice: entry.entryPrice, decisionId, trigger,
@@ -450,7 +511,7 @@ export function startPaperTrader(
    * the v41 anti-stall buys so the two paths can never drift apart.
    */
   function sizeEntry(lastClose: number): { qty: number; estCost: number } {
-    const target = bookEquity() * (params.maxPositionPct / 100);
+    const target = sizingEquity() * (params.maxPositionPct / 100);
     let qty = Math.floor(target / lastClose);
     let estCost = qty * lastClose;
     // Minimum purchase (Keith, 2026-11-14): no position smaller than
@@ -473,6 +534,7 @@ export function startPaperTrader(
    * book fully committed — still applies to stall-buys.
    */
   function gateEntry(
+    symbol: string,
     lastClose: number,
     regimeVerdict: string | null,
   ): { qty: number; estCost: number; verdict: string | null } {
@@ -486,9 +548,25 @@ export function startPaperTrader(
         (sum, e) => sum + e.entryPrice * e.qty,
         0,
       ) + state.pendingEntries.reduce((sum, p) => sum + p.estCost, 0);
-    const target = bookEquity() * (params.maxPositionPct / 100);
+    const target = sizingEquity() * (params.maxPositionPct / 100);
+    const ceilingVerdict = allocationCeilingVerdict(
+      committed,
+      estCost,
+      explicitAllocation,
+      money,
+    );
     let verdict: string | null = null;
-    if (regimeVerdict !== null) {
+    // v50 duplicate-entry guard: one buy order per symbol per ET
+    // date, however many times an evaluation pass runs.
+    const duplicateVerdict = duplicateEntryVerdict(
+      state.orderLedger,
+      symbol,
+      "buy",
+      etDate(),
+    );
+    if (duplicateVerdict !== null) {
+      verdict = duplicateVerdict;
+    } else if (regimeVerdict !== null) {
       verdict = regimeVerdict;
     } else if (dailyCapHit) {
       verdict = `daily loss cap hit — realized ${money(realizedToday())} today vs cap ${money(-((params.maxDailyLossPct / 100) * state.startCapital))}`;
@@ -496,6 +574,8 @@ export function startPaperTrader(
       verdict = `max positions reached (${openCount}/${params.maxPositions})`;
     } else if (qty < 1) {
       verdict = `one share (${money(lastClose)}) exceeds the ${params.maxPositionPct}% position cap (${money(target)})`;
+    } else if (ceilingVerdict !== null) {
+      verdict = ceilingVerdict;
     } else if (committed + estCost > bookEquity()) {
       verdict = `the ${money(state.startCapital)} book is fully committed (${money(committed)} open + ${money(estCost)} new > ${money(bookEquity())})`;
     }
@@ -585,6 +665,7 @@ export function startPaperTrader(
 
       // ---- Risk Gate (shared with the v41 anti-stall buys) --------
       const { qty, estCost, verdict } = gateEntry(
+        symbol,
         last.close,
         regimeOk
           ? null
@@ -603,12 +684,13 @@ export function startPaperTrader(
       const decisionId = emit({
         type: "signal", symbol, side: "buy", qty, price: round2(last.close), pnl: null,
         reason:
-          `PAPER · ENTRY signal — ${indicators} · Risk Gate: APPROVED — ${params.maxPositionPct}% of the ${money(bookEquity())} book = ${money(bookEquity() * (params.maxPositionPct / 100))} → ${qty} shares ≈ ${money(estCost)}; ` +
+          `PAPER · ENTRY signal — ${indicators} · Risk Gate: APPROVED — ${params.maxPositionPct}% of the ${money(sizingEquity())} book = ${money(sizingEquity() * (params.maxPositionPct / 100))} → ${qty} shares ≈ ${money(estCost)}; ` +
           `positions ${Object.keys(state.entries).length + state.pendingEntries.length}/${params.maxPositions}; SPY uptrend intact · ${paramsSnapshot()} · order: market-on-open, fills at the next session open`,
       });
       const order: AlpacaOrder = await client.createOrder({
         symbol, qty, side: "buy", type: "market", timeInForce: "opg",
       });
+      recordPlacedOrder(state.orderLedger, symbol, "buy", etDate());
       state.pendingEntries.push({
         orderId: order.id, symbol, qty, estCost,
         decisionId, reason: `20-day breakout, RSI(14) ${rsi!.toFixed(1)}`,
@@ -621,7 +703,6 @@ export function startPaperTrader(
     // can fire on a day her breakout screen is quiet.
     await maybeStallBuy(spyBars, held);
 
-    state.lastEvalDate = etDate();
     save();
     console.log(
       `[paper] ${bot.name}: daily evaluation complete — ${entriesSubmitted} entries submitted, ` +
@@ -710,7 +791,7 @@ export function startPaperTrader(
       }
       // The stall-buy OVERRIDES the SPY-regime gate (Keith,
       // 2026-12-10): regimeVerdict null. Every other check applies.
-      const { qty, estCost, verdict } = gateEntry(last.close, null);
+      const { qty, estCost, verdict } = gateEntry(stock.ticker, last.close, null);
       if (verdict !== null) {
         emit({
           type: "signal", symbol: stock.ticker, side: "buy", qty, price: round2(last.close), pnl: null,
@@ -721,12 +802,13 @@ export function startPaperTrader(
       const decisionId = emit({
         type: "signal", symbol: stock.ticker, side: "buy", qty, price: round2(last.close), pnl: null,
         reason:
-          `PAPER · ANTI-STALL ENTRY signal — ${stock.ticker} top-${params.antiStallTopN} mover of the $${ANTI_STALL_MIN_MCAP_B}B four-category scan (Day ${dayPct}, scan as-of ${scan.asOf}); ${stallText} · Risk Gate: APPROVED — ${params.maxPositionPct}% of the ${money(bookEquity())} book = ${money(bookEquity() * (params.maxPositionPct / 100))} → ${qty} shares ≈ ${money(estCost)}; ` +
+          `PAPER · ANTI-STALL ENTRY signal — ${stock.ticker} top-${params.antiStallTopN} mover of the $${ANTI_STALL_MIN_MCAP_B}B four-category scan (Day ${dayPct}, scan as-of ${scan.asOf}); ${stallText} · Risk Gate: APPROVED — ${params.maxPositionPct}% of the ${money(sizingEquity())} book = ${money(sizingEquity() * (params.maxPositionPct / 100))} → ${qty} shares ≈ ${money(estCost)}; ` +
           `SPY-regime gate overridden for stall-buys · ${paramsSnapshot()} · order: market-on-open, fills at the next session open`,
       });
       const order: AlpacaOrder = await client.createOrder({
         symbol: stock.ticker, qty, side: "buy", type: "market", timeInForce: "opg",
       });
+      recordPlacedOrder(state.orderLedger, stock.ticker, "buy", etDate());
       state.pendingEntries.push({
         orderId: order.id, symbol: stock.ticker, qty, estCost,
         decisionId, reason: `anti-stall top-${params.antiStallTopN} scan mover (as-of ${scan.asOf}, Day ${dayPct})`,
@@ -828,7 +910,15 @@ export function startPaperTrader(
     save();
   }
 
+  // v50: ticks must never overlap. An evaluation fetches bars for the
+  // whole universe sequentially and routinely outlives the 30s tick;
+  // without this guard the next tick started a second concurrent
+  // evaluation and both placed orders (2026-12-30 incident). Every
+  // other runner already had this guard; paper.ts was the exception.
+  let tickBusy = false;
   async function tick(): Promise<void> {
+    if (tickBusy) return;
+    tickBusy = true;
     try {
       // Reset All Data (v22): checked first, before liquidations and
       // polls, so nothing from the old book can act or report into
@@ -846,7 +936,7 @@ export function startPaperTrader(
         save();
         control.noteResetApplied?.(pendingReset.id, bot.codename);
         console.log(
-          `[paper] ${bot.name}: DATA RESET applied — book wiped back to the $${STARTING_CAPITAL} start; app positions erased (broker-side positions untouched, now untracked)`,
+          `[paper] ${bot.name}: DATA RESET applied — book wiped back to the ${money(seedCapital)} allocation start; app positions erased (broker-side positions untouched, now untracked)`,
         );
         return;
       }
@@ -880,14 +970,30 @@ export function startPaperTrader(
         const yesterday = etDate(new Date(Date.now() - 86_400_000));
         const missedDays = state.lastEvalDate === null || state.lastEvalDate < yesterday;
         if (etMinutes() >= 16 * 60 + 5 || missedDays) {
+          // v50 stamp-then-run latch: persist today's stamp BEFORE
+          // evaluating, so a throw/crash mid-pass can never re-fire
+          // the evaluation (and its orders) on the next tick. A
+          // failed pass is logged loudly and waits for tomorrow —
+          // entries are market-on-open by design, so a missed day
+          // costs a day, never a duplicate order. Placement after
+          // the close is the intentional design (opg on Alpaca; a
+          // queued DAY order on Schwab) — exactly ONE placement,
+          // guaranteed by this latch + the duplicate-entry ledger.
+          state.lastEvalDate = today;
+          save();
+          console.log(
+            `[paper] ${bot.name}: daily evaluation latch stamped for ${today} — evaluating once`,
+          );
           await evaluate();
         }
       }
     } catch (err) {
       console.error(
-        `[paper] ${bot.name}: tick failed (will retry):`,
+        `[paper] ${bot.name}: tick failed (will retry next tick; a stamped evaluation latch will NOT re-fire today):`,
         err instanceof Error ? err.message : err,
       );
+    } finally {
+      tickBusy = false;
     }
   }
 

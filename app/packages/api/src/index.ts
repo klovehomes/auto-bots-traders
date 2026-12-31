@@ -410,7 +410,7 @@ async function main(): Promise<void> {
               ` · applies on engine restart`,
             ts: new Date().toISOString(),
           });
-          broadcast(stored);
+          if (stored !== null) broadcast(stored);
         }
         const { sourcePath: _sourcePath, ...view } = result;
         return {
@@ -769,6 +769,11 @@ async function main(): Promise<void> {
     // number, and the stamped event is both the durable record and
     // the broadcast frame — dashboards merge history and live by seq.
     const stored = historyStore.append(parsed.data);
+    if (stored === null) {
+      // Identical re-emission (engine restart artifact): already
+      // recorded with its original ts; no duplicate, no broadcast.
+      return { ok: true, duplicate: true, delivered: 0 };
+    }
     const payload = JSON.stringify(stored);
     for (const client of clients) {
       if (client.readyState === WebSocket.OPEN) client.send(payload);

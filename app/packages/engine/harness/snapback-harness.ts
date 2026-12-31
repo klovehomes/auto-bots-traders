@@ -13,7 +13,7 @@
  *      max positions (6/6), daily loss cap (1.5% of book)
  *   6. exits: reversion to the 20-day mean, +12% take profit (v45
  *      default; was +7% in v35 — a +7.1% move must NOT exit), −5% stop,
- *      5-trading-day max hold
+ *      20-trading-day max hold
  *   7. halt cancels HER open orders
  *   8. kill + liquidate closes ONLY her tracked positions (a foreign
  *      position on the shared account is untouched; exits are
@@ -675,15 +675,15 @@ async function main(): Promise<void> {
       st.realizedByDay?.["2026-11-04"] === -101.2);
   }
   {
-    // Time stop: entered Wed Nov 4; Wed Nov 11 is 5 trading days on;
+    // Time stop: entered Wed Nov 4; Thu Dec 3 is 20+ trading days on;
     // price unchanged at $90 so no other leg can fire.
     const s = bootZEntry();
     await until("z entry", () => s.broker.createdOrders.length === 1);
-    s.setNow(new Date("2026-11-11T15:00:00Z"));
+    s.setNow(new Date("2026-12-03T15:00:00Z"));
     await until("time-stop close", () =>
       s.events.some((e) => e.type === "close" && e.symbol === "SPY"));
     const close = s.events.find((e) => e.type === "close");
-    check("exit: 5-trading-day max hold fires flat (pnl $0)",
+    check("exit: 20-trading-day max hold fires flat (pnl $0)",
       close?.pnl === 0 && close.reason.includes("max hold"),
       `pnl=${close?.pnl} reason=${close?.reason}`);
   }

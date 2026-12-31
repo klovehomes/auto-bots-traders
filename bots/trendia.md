@@ -21,6 +21,7 @@ rules:
   anti_stall_days: 5
   anti_stall_top_n: 2
 risk:
+  allocation_usd: 1000 (total dollars Trendia may deploy — her whole book; position %, daily loss cap and anti-stall sizing scale off it, deployed capital never exceeds it)
   max_position_pct: 20
   min_notional: 95 (minimum purchase size per position)
   max_positions: 5

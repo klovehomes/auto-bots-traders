@@ -30,6 +30,8 @@ export interface AlpacaOrder {
   qty: number;
   filledQty: number;
   filledAvgPrice: number | null;
+  /** Broker fill timestamp (ISO-8601), null until filled. */
+  filledAt?: string | null;
   status: string;
   type: string;
   timeInForce: string;
@@ -137,6 +139,7 @@ interface RawOrder {
   qty: string;
   filled_qty: string;
   filled_avg_price: string | null;
+  filled_at: string | null;
   status: string;
   type: string;
   time_in_force: string;
@@ -151,6 +154,7 @@ function toOrder(o: RawOrder): AlpacaOrder {
     filledQty: Number(o.filled_qty),
     filledAvgPrice:
       o.filled_avg_price === null ? null : Number(o.filled_avg_price),
+    filledAt: o.filled_at ?? null,
     status: o.status,
     type: o.type,
     timeInForce: o.time_in_force,

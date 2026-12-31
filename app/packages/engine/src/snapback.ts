@@ -7,6 +7,11 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 import { readBotParams, type BotConfig, type FleetEvent } from "@fleet/shared";
+import {
+  allocationCeilingVerdict,
+  allocationSizingEquity,
+  explicitAllocationUsd,
+} from "./allocation.js";
 import type {
   AlpacaClientLike,
   AlpacaOrder,
@@ -22,6 +27,12 @@ import {
   type HomingPigeon,
 } from "./indicators.js";
 import { tradingDaysBetween } from "./vega.js";
+import {
+  duplicateEntryVerdict,
+  isRegularMarketHoursET,
+  recordPlacedOrder,
+  type OrderLedger,
+} from "./guard.js";
 
 /**
  * PHASE 4 — Snapback on the Alpaca PAPER account with real market data.
@@ -69,7 +80,7 @@ import { tradingDaysBetween } from "./vega.js";
  *   BELOW the 20-day mean (the dip she actually bought). The entry
  *   records the mean at entry and which side of it the fill was on;
  *   a position entered at/above the mean exits only on the take-profit
- *   target, the −5% stop, or the 5-day max hold.
+ *   target, the −5% stop, or the 20-day max hold.
  * - Same-day re-entry cooldown: after any exit of a symbol, she does
  *   not re-enter that symbol again on the same ET trading day (the
  *   last-exit date per symbol persists in state; skips are counted
@@ -174,10 +185,14 @@ interface SnapbackState {
    *  the same-day re-entry cooldown (Phase 6). */
   lastExitBySymbol: Record<string, string>;
   lastEvalHour: string | null;
+  /** v50 duplicate-entry ledger: "<symbol>|<side>" → eval-hour key. */
+  orderLedger: OrderLedger;
   decisionCounter: number;
 }
 
 interface SnapbackParams {
+  /** Per-bot dollar allocation (v49); schema default $10,000. */
+  allocationUsd: number;
   zEntry: number;
   rsiPeriod: number;
   rsiEntry: number;
@@ -224,6 +239,7 @@ export function startSnapbackTrader(
   // when valid, else default — take profit defaults to 12%).
   const p = readBotParams(bot);
   const params: SnapbackParams = {
+    allocationUsd: Number(p.allocation_usd),
     zEntry: Number(p.z_entry),
     rsiPeriod: Number(p.rsi_period),
     rsiEntry: Number(p.rsi_entry),
@@ -282,8 +298,13 @@ export function startSnapbackTrader(
     );
   }
 
+  // v49 allocation: explicit allocation_usd is authoritative for
+  // the book size; absent, legacy seed/re-seed behavior applies.
+  const explicitAllocation = explicitAllocationUsd(bot);
+  const seedCapital = explicitAllocation ?? STARTING_CAPITAL;
+
   const freshState = (): SnapbackState => ({
-    startCapital: STARTING_CAPITAL,
+    startCapital: seedCapital,
     realizedTotal: 0,
     realizedByDay: {},
     entries: {},
@@ -291,6 +312,7 @@ export function startSnapbackTrader(
     pendingExits: [],
     lastExitBySymbol: {},
     lastEvalHour: null,
+    orderLedger: {},
     decisionCounter: 0,
   });
 
@@ -337,7 +359,25 @@ export function startSnapbackTrader(
   // tracked, no pending exits) re-seeds to the new capital and logs
   // it. A touched book keeps its original start and logs the skip.
   // Pending unfilled entry orders do not block a re-seed.
-  if (persistedRaw !== null && state.startCapital !== STARTING_CAPITAL) {
+  if (
+    explicitAllocation !== null &&
+    persistedRaw !== null &&
+    state.startCapital !== explicitAllocation
+  ) {
+    // Allocation change on an existing book: base moves, realized
+    // PnL / positions / pending orders preserved; over-allocation
+    // blocks new entries via the ceiling, never force-sells.
+    const from = state.startCapital;
+    state.startCapital = explicitAllocation;
+    console.log(
+      `[snapback] ${bot.name}: allocation applied ${money(from)} → ${money(explicitAllocation)} (book base resized; realized ${money(state.realizedTotal)}, ${Object.keys(state.entries).length} open position(s) and pending orders preserved)`,
+    );
+    save();
+  } else if (
+    explicitAllocation === null &&
+    persistedRaw !== null &&
+    state.startCapital !== STARTING_CAPITAL
+  ) {
     const untouched =
       state.realizedTotal === 0 &&
       Object.values(state.realizedByDay).every((v) => v === 0) &&
@@ -358,10 +398,13 @@ export function startSnapbackTrader(
   }
 
   const bookEquity = (): number => state.startCapital + state.realizedTotal;
+  /** %-of-book sizing base: capped at an explicit allocation (v49). */
+  const sizingEquity = (): number =>
+    allocationSizingEquity(bookEquity(), explicitAllocation);
   const realizedToday = (): number => state.realizedByDay[etDate(now())] ?? 0;
 
   const emit = (
-    partial: Omit<FleetEvent, "bot" | "decision_id" | "ts">,
+    partial: Omit<FleetEvent, "bot" | "decision_id" | "ts"> & { ts?: string },
     decisionId?: string,
   ): string => {
     let id = decisionId;
@@ -373,7 +416,7 @@ export function startSnapbackTrader(
       ...partial,
       bot: bot.name,
       decision_id: id,
-      ts: now().toISOString(),
+      ts: partial.ts ?? now().toISOString(),
     };
     console.log(
       `[snapback] ${event.bot} ${event.type} ${event.symbol ?? ""} ${event.side ?? ""} ` +
@@ -385,7 +428,7 @@ export function startSnapbackTrader(
   };
 
   const paramsSnapshot = (): string =>
-    `params snapshot: universe ${params.universe.length} symbols, trend filter price > ${TREND_PERIOD}DMA, ` +
+    `params snapshot: allocation ${money(params.allocationUsd)}, universe ${params.universe.length} symbols, trend filter price > ${TREND_PERIOD}DMA, ` +
     `entry z < ${params.zEntry} on the ${params.meanPeriod}-day mean (population SD) or RSI(${params.rsiPeriod}) < ${params.rsiEntry} or a confirmed homing pigeon ` +
     `(two black daily candles, small body inside the long body, confirmed by the next close above), ` +
     `exits at the ${params.meanPeriod}-day mean (only when entered below it) / +${params.takeProfitPct}% / stop ${params.stopLossPct}% / ${params.maxHoldDays} trading days max hold, no same-day re-entry after an exit, ` +
@@ -553,6 +596,7 @@ export function startSnapbackTrader(
             qty: order.filledQty,
             price: round2(order.filledAvgPrice),
             pnl: null,
+            ts: order.filledAt ?? undefined,
             reason:
               `PAPER · entry filled @ ${money(order.filledAvgPrice)} — ${p.reason}` +
               (order.filledQty < p.qty
@@ -622,6 +666,7 @@ export function startSnapbackTrader(
             qty: filledQty,
             price: round2(order.filledAvgPrice),
             pnl,
+            ts: order.filledAt ?? undefined,
             reason: `PAPER · exit filled @ ${money(order.filledAvgPrice)} — ${p.trigger}`,
           },
           p.decisionId,
@@ -653,6 +698,13 @@ export function startSnapbackTrader(
   ): Promise<void> {
     const entry = state.entries[symbol];
     if (!entry) return;
+    // v50: never stack a second exit on a symbol already exiting.
+    if (state.pendingExits.some((p) => p.symbol === symbol)) {
+      console.warn(
+        `[snapback] ${bot.name}: exit for ${symbol} skipped — an exit order is already pending (${trigger})`,
+      );
+      return;
+    }
     const decisionId = emit({
       type: "signal",
       symbol,
@@ -887,7 +939,7 @@ export function startSnapbackTrader(
           (sum, e) => sum + e.entryPrice * e.qty,
           0,
         ) + state.pendingEntries.reduce((sum, p) => sum + p.estCost, 0);
-      const target = bookEquity() * (params.maxPositionPct / 100);
+      const target = sizingEquity() * (params.maxPositionPct / 100);
       let qty = Math.floor(target / price);
       let estCost = qty * price;
       // Minimum purchase (Keith, 2026-11-14): no position smaller than
@@ -900,12 +952,27 @@ export function startSnapbackTrader(
       }
 
       let verdict: string | null = null;
-      if (dailyCapHit) {
+      const duplicateVerdict = duplicateEntryVerdict(
+        state.orderLedger, symbol, "buy", etHourKey(now()),
+      );
+      if (duplicateVerdict !== null) {
+        verdict = duplicateVerdict;
+      } else if (dailyCapHit) {
         verdict = `daily loss cap hit — realized ${money(realizedToday())} today vs cap ${money(-((params.maxDailyLossPct / 100) * state.startCapital))}`;
       } else if (openCount >= params.maxPositions) {
         verdict = `max positions reached (${openCount}/${params.maxPositions})`;
       } else if (qty < 1) {
         verdict = `position cap: one share (${money(price)}) exceeds the ${params.maxPositionPct}% position cap (${money(target)}) — no order placed`;
+      } else if (
+        allocationCeilingVerdict(committed, estCost, explicitAllocation, money) !==
+        null
+      ) {
+        verdict = allocationCeilingVerdict(
+          committed,
+          estCost,
+          explicitAllocation,
+          money,
+        );
       } else if (committed + estCost > bookEquity()) {
         verdict = `the ${money(state.startCapital)} book is fully committed (${money(committed)} open + ${money(estCost)} new > ${money(bookEquity())})`;
       }
@@ -933,7 +1000,7 @@ export function startSnapbackTrader(
         pnl: null,
         reason:
           `PAPER · ENTRY signal — ${indicators}; price above the ${TREND_PERIOD}DMA ${money(stretch.sma200)} · Risk Gate: APPROVED — ` +
-          `${params.maxPositionPct}% of the ${money(bookEquity())} book = ${money(target)} → ${qty} shares ≈ ${money(estCost)}; ` +
+          `${params.maxPositionPct}% of the ${money(sizingEquity())} book = ${money(target)} → ${qty} shares ≈ ${money(estCost)}; ` +
           `positions ${openCount}/${params.maxPositions} · ${paramsSnapshot()} · order: market, fills intraday`,
       });
       const order: AlpacaOrder = await client.createOrder({
@@ -943,6 +1010,7 @@ export function startSnapbackTrader(
         type: "market",
         timeInForce: "day",
       });
+      recordPlacedOrder(state.orderLedger, symbol, "buy", etHourKey(now()));
       state.pendingEntries.push({
         orderId: order.id,
         symbol,
@@ -1099,7 +1167,7 @@ export function startSnapbackTrader(
         save();
         control.noteResetApplied?.(pendingReset.id, bot.codename);
         console.log(
-          `[snapback] ${bot.name}: DATA RESET applied — book wiped back to the $${STARTING_CAPITAL} start; app positions erased (broker-side positions untouched, now untracked)`,
+          `[snapback] ${bot.name}: DATA RESET applied — book wiped back to the ${money(seedCapital)} allocation start; app positions erased (broker-side positions untouched, now untracked)`,
         );
         return;
       }
@@ -1128,13 +1196,17 @@ export function startSnapbackTrader(
       }
 
       const clock = await client.getClock();
-      if (clock.isOpen) {
+      // v50: broker clock AND regular ET hours — no new order
+      // placement after hours, whatever either source claims alone.
+      if (clock.isOpen && isRegularMarketHoursET(now())) {
         await checkExits();
         const key = etHourKey(now());
         if (state.lastEvalHour !== key) {
-          await evaluate();
+          // v50 stamp-then-run: a throw mid-evaluation must not
+          // re-fire this hour's evaluation (and its orders).
           state.lastEvalHour = key;
           save();
+          await evaluate();
         }
       }
     } catch (err) {

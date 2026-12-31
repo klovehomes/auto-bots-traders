@@ -136,8 +136,22 @@ const dollars = (): NumOpts => ({
   riskIncreasing: "higher",
 });
 
+
+/**
+ * Per-bot dollar allocation (v49): the bot's total book. Position
+ * sizing, the daily loss cap, and anti-stall buys all scale off it,
+ * and deployed capital (open positions at cost + pending buys) may
+ * never exceed it. Default matches the historical $10,000 virtual
+ * book, so an untouched bot file behaves exactly as before.
+ */
+const allocation = (): BotParamSpec =>
+  money("allocation_usd", "Allocation", 10000,
+    "Total dollars this bot may deploy — its whole book. Position size %, daily loss cap and anti-stall sizing scale off it, and deployed capital never exceeds it.",
+    { min: 100, max: 1000000, step: 50, unit: "$", riskIncreasing: "higher" });
+
 export const BOT_PARAM_SCHEMAS: Record<string, BotParamSpec[]> = {
   trendia: [
+    allocation(),
     money("max_position_pct", "Max position size", 20,
       "Largest single position, as a share of the book.", pct(20)),
     money("max_positions", "Max positions", 5,
@@ -169,6 +183,7 @@ export const BOT_PARAM_SCHEMAS: Record<string, BotParamSpec[]> = {
       { min: 1, max: 10, step: 1, riskIncreasing: "higher" }),
   ],
   snapback: [
+    allocation(),
     money("max_position_pct", "Max position size", 20,
       "Largest single position, as a share of the book.", pct(20)),
     money("max_positions", "Max positions", 6,
@@ -194,7 +209,7 @@ export const BOT_PARAM_SCHEMAS: Record<string, BotParamSpec[]> = {
       { min: 0.1, max: 200, step: 0.1, unit: "%", riskIncreasing: "higher" }),
     stratRisk("stop_loss_pct", "Stop loss", 5,
       "Sell when a position is down this much from entry.", pct(5)),
-    strat("max_hold_days", "Max hold", 5,
+    strat("max_hold_days", "Max hold", 20,
       "Sell after this many trading days, win or lose.",
       { min: 1, max: 60, step: 1, unit: "days", riskIncreasing: "higher" }),
     {
@@ -209,6 +224,7 @@ export const BOT_PARAM_SCHEMAS: Record<string, BotParamSpec[]> = {
     },
   ],
   vega: [
+    allocation(),
     money("max_position_pct", "Max position size", 6,
       "Most premium paid per options position, as a share of the book.", pct(6)),
     money("max_positions", "Max positions", 6,
@@ -251,6 +267,7 @@ export const BOT_PARAM_SCHEMAS: Record<string, BotParamSpec[]> = {
       { min: 0.1, max: 100, step: 0.1, unit: "%", riskIncreasing: "higher" }),
   ],
   wesley: [
+    allocation(),
     money("max_position_pct", "Max position size", 100,
       "Largest single position, as a share of the book (the wheel trades 100-share blocks).",
       pct(100)),
@@ -301,6 +318,7 @@ export const BOT_PARAM_SCHEMAS: Record<string, BotParamSpec[]> = {
       { min: 0.1, max: 100, step: 0.1, unit: "%", riskIncreasing: "higher" }),
   ],
   polycrypt9000: [
+    allocation(),
     money("prediction_max_position_pct", "Max position (prediction)", 3,
       "Largest prediction-market position, as a share of the book.", pct(3)),
     money("crypto_max_position_pct", "Max position (crypto)", 15,

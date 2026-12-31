@@ -18,7 +18,7 @@ rules:
   rsi_entry: 10
   mean_period: 20
   take_profit_pct: 8.1
-  max_hold_days: 40
+  max_hold_days: 20
   homing_pigeon_enabled: true
 risk:
   max_position_pct: 20
@@ -50,5 +50,5 @@ more often than it reverses — so I only ever take it confirmed, never on the
 pattern alone, and the 200-day filter still applies.
 
 I get in, I get paid by the reversion, and I get out. I don't fall in love
-with a trade that was only ever meant to be rented: five days is my limit,
+with a trade that was only ever meant to be rented: twenty days is my limit,
 win or lose. Small, frequent, boring profits — that's the whole personality.

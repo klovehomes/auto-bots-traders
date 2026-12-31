@@ -7,6 +7,11 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 import { readBotParams, type BotConfig, type FleetEvent } from "@fleet/shared";
+import {
+  allocationCeilingVerdict,
+  allocationSizingEquity,
+  explicitAllocationUsd,
+} from "./allocation.js";
 import type {
   AlpacaClientLike,
   AlpacaOrder,
@@ -25,6 +30,12 @@ import {
   type DailyBar,
   type TimedBar,
 } from "./indicators.js";
+import {
+  duplicateEntryVerdict,
+  isRegularMarketHoursET,
+  recordPlacedOrder,
+  type OrderLedger,
+} from "./guard.js";
 
 /**
  * PHASE 3 — Vega on the Alpaca PAPER account with real options data.
@@ -183,12 +194,16 @@ interface VegaState {
   pendingEntries: PendingVegaEntry[];
   pendingExits: PendingVegaExit[];
   lastEvalHour: string | null;
+  /** v50 duplicate-entry ledger: "<contract>|<side>" → eval-hour key. */
+  orderLedger: OrderLedger;
   earnings: EarningsState;
   ivByUnderlying: Record<string, Record<string, number>>;
   decisionCounter: number;
 }
 
 interface VegaParams {
+  /** Per-bot dollar allocation (v49); schema default $10,000. */
+  allocationUsd: number;
   pool: string[];
   /** Underlying price floor — there is deliberately no ceiling (Keith, 2026-11-03). */
   priceMin: number;
@@ -419,6 +434,7 @@ export function startVegaTrader(
   // v45: adjustable params from the shared schema.
   const p = readBotParams(bot);
   const params: VegaParams = {
+    allocationUsd: Number(p.allocation_usd),
     pool: (bot.candidate_pool ?? bot.watchlist_examples ?? []).filter(
       (v): v is string => typeof v === "string",
     ),
@@ -444,9 +460,14 @@ export function startVegaTrader(
     "data/paper-vega-state.json";
   const tickMs = deps.tickMs ?? TICK_MS;
 
+  // v49 allocation: explicit allocation_usd is authoritative for
+  // both books' size; absent, legacy seed/re-seed behavior applies.
+  const explicitAllocation = explicitAllocationUsd(bot);
+  const seedCapital = explicitAllocation ?? STARTING_CAPITAL;
+
   const freshState = (): VegaState => ({
-    startCapital: STARTING_CAPITAL,
-    shadowStartCapital: STARTING_CAPITAL,
+    startCapital: seedCapital,
+    shadowStartCapital: seedCapital,
     realizedTotal: 0,
     realizedByDay: {},
     shadowRealizedTotal: 0,
@@ -456,6 +477,7 @@ export function startVegaTrader(
     pendingEntries: [],
     pendingExits: [],
     lastEvalHour: null,
+    orderLedger: {},
     earnings: {
       fetchedFor: null,
       available: false,
@@ -512,7 +534,27 @@ export function startVegaTrader(
   // already has a track record would rewrite its percentages. Pending
   // unfilled entry orders do not block a re-seed and are left alone.
   // Each book (live / shadow) is judged on its own ledger.
-  if (persistedRaw !== null) {
+  if (explicitAllocation !== null && persistedRaw !== null) {
+    // Allocation change on existing books: bases move, realized PnL
+    // / contracts / pending orders preserved; over-allocation
+    // blocks new entries via the ceiling, never force-sells.
+    let dirty = false;
+    if (state.startCapital !== explicitAllocation) {
+      console.log(
+        `[vega] ${bot.name}: allocation applied ${money(state.startCapital)} → ${money(explicitAllocation)} (book base resized; realized ${money(state.realizedTotal)}, ${Object.keys(state.contracts).length} open contract(s) and pending orders preserved)`,
+      );
+      state.startCapital = explicitAllocation;
+      dirty = true;
+    }
+    if (state.shadowStartCapital !== explicitAllocation) {
+      console.log(
+        `[vega] ${bot.name}: allocation applied to shadow book ${money(state.shadowStartCapital)} → ${money(explicitAllocation)} (shadow realized ${money(state.shadowRealizedTotal)}, ${Object.keys(state.shadowContracts).length} open shadow contract(s) preserved)`,
+      );
+      state.shadowStartCapital = explicitAllocation;
+      dirty = true;
+    }
+    if (dirty) save();
+  } else if (persistedRaw !== null) {
     const allZero = (byDay: Record<string, number>): boolean =>
       Object.values(byDay).every((v) => v === 0);
     let dirty = false;
@@ -570,6 +612,9 @@ export function startVegaTrader(
   const bookEquity = (): number =>
     startCapital() +
     (shadow ? state.shadowRealizedTotal : state.realizedTotal);
+  /** %-of-book sizing base: capped at an explicit allocation (v49). */
+  const sizingEquity = (): number =>
+    allocationSizingEquity(bookEquity(), explicitAllocation);
   const realizedToday = (): number =>
     (shadow ? state.shadowRealizedByDay : state.realizedByDay)[etDate(now())] ??
     0;
@@ -589,7 +634,7 @@ export function startVegaTrader(
   };
 
   const emit = (
-    partial: Omit<FleetEvent, "bot" | "decision_id" | "ts">,
+    partial: Omit<FleetEvent, "bot" | "decision_id" | "ts"> & { ts?: string },
     decisionId?: string,
   ): string => {
     let id = decisionId;
@@ -601,7 +646,7 @@ export function startVegaTrader(
       ...partial,
       bot: bot.name,
       decision_id: id,
-      ts: now().toISOString(),
+      ts: partial.ts ?? now().toISOString(),
     };
     console.log(
       `[vega] ${event.bot} ${event.type} ${event.symbol ?? ""} ${event.side ?? ""} ` +
@@ -613,7 +658,7 @@ export function startVegaTrader(
   };
 
   const paramsSnapshot = (): string =>
-    `params snapshot: pool ${params.pool.length} symbols, price floor ${money(params.priceMin)} with no price ceiling, ` +
+    `params snapshot: allocation ${money(params.allocationUsd)}, pool ${params.pool.length} symbols, price floor ${money(params.priceMin)} with no price ceiling, ` +
     `ATR(${ATR_PERIOD}) ≥ ${params.atrMinPct}% of price, strike ${params.otmTargetPct}% out of the money (nearest listed at-or-beyond), contracts sized so premium ≥ ${money(params.minPremiumDollars)} and ≤ ${params.maxPositionPct}% of book, expiry ${params.expiryMinDays}–${params.expiryMaxDays} days, ` +
     `OI ≥ ${params.oiMin.toLocaleString("en-US")}, spread ≤ ${params.spreadMaxPct}% of mid, premium cap ${params.maxPositionPct}% of book, ` +
     `max_positions ${params.maxPositions}, stop ${params.stopLossPct}%, take_profit ${params.takeProfitPct}%, ` +
@@ -778,6 +823,7 @@ export function startVegaTrader(
             qty: order.filledQty,
             price: round2(order.filledAvgPrice),
             pnl: null,
+            ts: order.filledAt ?? undefined,
             reason:
               `PAPER · entry filled @ ${money(order.filledAvgPrice)}/contract — ${p.qty} contract(s) of ${p.contractSymbol} ` +
               `(${p.underlying} ${p.optionType}) opened`,
@@ -908,6 +954,7 @@ export function startVegaTrader(
             qty: p.qty,
             price: round2(order.filledAvgPrice),
             pnl,
+            ts: order.filledAt ?? undefined,
             reason: `PAPER · exit filled @ ${money(order.filledAvgPrice)}/contract — ${p.trigger}`,
           },
           p.decisionId,
@@ -936,6 +983,13 @@ export function startVegaTrader(
   ): Promise<void> {
     const pos = book()[contractSymbol];
     if (!pos) return;
+    // v50: never stack a second exit on a contract already exiting.
+    if (!shadow && state.pendingExits.some((p) => p.contractSymbol === contractSymbol)) {
+      console.warn(
+        `[vega] ${bot.name}: exit for ${contractSymbol} skipped — an exit order is already pending (${trigger})`,
+      );
+      return;
+    }
     if (shadow) {
       const decisionId = emit({
         type: "signal",
@@ -1277,7 +1331,7 @@ export function startVegaTrader(
       // $10,000 start). This is the cap check — the Risk Gate below uses
       // the same book equity and never re-litigates premium, so an
       // over-cap pick produces exactly one rejection record.
-      const capDollars = bookEquity() * (params.maxPositionPct / 100);
+      const capDollars = sizingEquity() * (params.maxPositionPct / 100);
       if (premiumDollars > capDollars + 1e-9) {
         gateRejected += 1;
         emit({
@@ -1289,7 +1343,7 @@ export function startVegaTrader(
           pnl: null,
           reason:
             `${tag} · ENTRY signal — ${screenText} · ${contractText} · Risk Gate: REJECTED — ` +
-            `premium cap: ${qty} contract${qty > 1 ? "s" : ""} at mid ${money(mid)} cost${qty > 1 ? "" : "s"} ${money(premiumDollars)}, over the ${params.maxPositionPct}% premium cap (${money(capDollars)} of the ${money(bookEquity())} book) · ${paramsSnapshot()}`,
+            `premium cap: ${qty} contract${qty > 1 ? "s" : ""} at mid ${money(mid)} cost${qty > 1 ? "" : "s"} ${money(premiumDollars)}, over the ${params.maxPositionPct}% premium cap (${money(capDollars)} of the ${money(sizingEquity())} book) · ${paramsSnapshot()}`,
         });
         continue;
       }
@@ -1297,19 +1351,45 @@ export function startVegaTrader(
       // ---- Risk Gate ---------------------------------------------------
       const openCount =
         Object.keys(book()).length + (shadow ? 0 : state.pendingEntries.length);
-      const committed = Object.values(book()).reduce(
-        (sum, p) => sum + p.entryPremium * p.qty * 100,
-        0,
-      );
+      const committed =
+        Object.values(book()).reduce(
+          (sum, p) => sum + p.entryPremium * p.qty * 100,
+          0,
+        ) +
+        (shadow
+          ? 0
+          : state.pendingEntries.reduce(
+              (sum, p) => sum + p.limitPrice * p.qty * 100,
+              0,
+            ));
       const estPremium = premiumDollars;
       const dailyCapHit =
         realizedToday() <= -((params.maxDailyLossPct / 100) * startCapital());
 
       let verdict: string | null = null;
-      if (dailyCapHit) {
+      const duplicateVerdict = duplicateEntryVerdict(
+        state.orderLedger, contract.symbol, "buy", etHourKey(now()),
+      );
+      if (duplicateVerdict !== null) {
+        verdict = duplicateVerdict;
+      } else if (dailyCapHit) {
         verdict = `daily loss cap hit — realized ${money(realizedToday())} today vs cap ${money(-((params.maxDailyLossPct / 100) * startCapital()))}`;
       } else if (openCount >= params.maxPositions) {
         verdict = `max positions reached (${openCount}/${params.maxPositions})`;
+      } else if (
+        allocationCeilingVerdict(
+          committed,
+          estPremium,
+          explicitAllocation,
+          money,
+        ) !== null
+      ) {
+        verdict = allocationCeilingVerdict(
+          committed,
+          estPremium,
+          explicitAllocation,
+          money,
+        );
       } else if (committed + estPremium > bookEquity()) {
         verdict = `the book is fully committed (${money(committed)} open premium + ${money(estPremium)} new > ${money(bookEquity())} book equity)`;
       }
@@ -1337,7 +1417,7 @@ export function startVegaTrader(
         pnl: null,
         reason:
           `${tag} · ENTRY signal — ${screenText} · ${contractText} · Risk Gate: APPROVED — ` +
-          `${qty} contract${qty > 1 ? "s" : ""} ≈ ${money(premiumDollars)} premium at mid (min ${money(params.minPremiumDollars)}, cap ${money(capDollars)} = ${params.maxPositionPct}% of the ${money(bookEquity())} book); ` +
+          `${qty} contract${qty > 1 ? "s" : ""} ≈ ${money(premiumDollars)} premium at mid (min ${money(params.minPremiumDollars)}, cap ${money(capDollars)} = ${params.maxPositionPct}% of the ${money(sizingEquity())} book); ` +
           `positions ${openCount}/${params.maxPositions}; earnings clear · ${paramsSnapshot()} · ` +
           (shadow
             ? "order intent ONLY — shadow mode places no broker orders"
@@ -1375,6 +1455,7 @@ export function startVegaTrader(
           timeInForce: "day",
           limitPrice: floor2(mid),
         });
+        recordPlacedOrder(state.orderLedger, contract.symbol, "buy", etHourKey(now()));
         state.pendingEntries.push({
           orderId: order.id,
           contractSymbol: contract.symbol,
@@ -1520,7 +1601,7 @@ export function startVegaTrader(
           price: round2(pos.avgEntryPrice),
           pnl: null,
           reason: `PAPER · contract position reconciled at engine start — ${pos.qty} contract(s) held @ avg entry ${money(pos.avgEntryPrice)} (opened before this engine session; expiry ${occ.expiry} taken from the contract symbol)`,
-        });
+        }, `vega-reconciled-${pos.symbol}`);
       }
     }
     for (const symbol of Object.keys(state.contracts)) {
@@ -1585,7 +1666,7 @@ export function startVegaTrader(
         save();
         control.noteResetApplied?.(pendingReset.id, bot.codename);
         console.log(
-          `[vega] ${bot.name}: DATA RESET applied — book wiped back to the $${STARTING_CAPITAL} start; app positions erased (broker-side positions untouched, now untracked)`,
+          `[vega] ${bot.name}: DATA RESET applied — book wiped back to the ${money(seedCapital)} allocation start; app positions erased (broker-side positions untouched, now untracked)`,
         );
         return;
       }
@@ -1615,13 +1696,16 @@ export function startVegaTrader(
       }
 
       const clock = await client.getClock();
-      if (clock.isOpen) {
+      // v50: broker clock AND regular ET hours — no new order
+      // placement after hours, whatever either source claims alone.
+      if (clock.isOpen && isRegularMarketHoursET(now())) {
         await managePositions();
         const key = etHourKey(now());
         if (state.lastEvalHour !== key) {
-          await evaluate();
+          // v50 stamp-then-run (see guard.ts).
           state.lastEvalHour = key;
           save();
+          await evaluate();
         }
       }
     } catch (err) {

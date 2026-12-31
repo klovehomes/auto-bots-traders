@@ -196,6 +196,24 @@ async function main(): Promise<void> {
   control.start();
   modeSupervisor.startReporting();
 
+  // Boot marker (v48): one explicit non-trade event per engine start
+  // so a restart boundary is visible in the stream instead of a
+  // batch of same-minute trade stamps. decision_id null keeps it out
+  // of decision/report counts; identical fill re-emissions after the
+  // restart are deduped at API ingest.
+  void postEvent({
+    bot: "Engine",
+    type: "signal",
+    decision_id: null,
+    symbol: null,
+    side: null,
+    qty: null,
+    price: null,
+    pnl: null,
+    reason: `ENGINE · restarted — state restored, MODE=${mode}; fills discovered on boot keep their real fill times`,
+    ts: new Date().toISOString(),
+  });
+
   // Reset All Data coordinator (v22): watches the control poll for a
   // pending reset, deletes the on-disk paper state files, waits until
   // every book-owning runner (or the simulator) has applied the wipe,
@@ -546,7 +564,7 @@ function startResetCoordinator(deps: {
         price: null,
         pnl: null,
         reason:
-          "DATA_RESET · Reset All Data executed — trade history wiped; every book restored to its $10,000 initial allocation; per-bot state reinitialized. Broker-side paper positions were NOT closed and are now untracked. The team stays halted until resumed.",
+          "DATA_RESET · Reset All Data executed — trade history wiped; every book restored to its allocation start; per-bot state reinitialized. Broker-side paper positions were NOT closed and are now untracked. The team stays halted until resumed.",
         ts: new Date().toISOString(),
       });
       eventEmitted = true;
