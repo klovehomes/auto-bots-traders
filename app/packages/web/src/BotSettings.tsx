@@ -36,9 +36,11 @@ interface BotSettingsProps {
   bot: BotConfig;
   apiBase: string;
   onClose: () => void;
+  /** Notified after a successful save/reset (e.g. allocation refresh). */
+  onSaved?: () => void;
 }
 
-export function BotSettings({ bot, apiBase, onClose }: BotSettingsProps) {
+export function BotSettings({ bot, apiBase, onClose, onSaved }: BotSettingsProps) {
   const [schema, setSchema] = useState<BotParamSpec[] | null>(null);
   const [original, setOriginal] = useState<ParamValues>({});
   const [draft, setDraft] = useState<Record<string, string>>({});
@@ -151,6 +153,7 @@ export function BotSettings({ bot, apiBase, onClose }: BotSettingsProps) {
       const data = (await res.json().catch(() => null)) as ParamsResponse | null;
       if (!res.ok || !data) throw new Error(data?.error ?? `HTTP ${res.status}`);
       applyResponse(data);
+      onSaved?.();
       setConfirmRisk(null);
       setConfirmReset(false);
     } catch (err) {

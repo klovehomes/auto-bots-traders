@@ -19,8 +19,14 @@ import { weatherIntensity } from "@fleet/shared/weather";
  */
 
 /**
- * Equal starting allocation: $5,000/bot paper as decided 2026-10-30,
- * doubled to $10,000/bot by Keith on 2026-11-03 (sim matches).
+ * Default starting allocation: $5,000/bot paper as decided
+ * 2026-10-30, doubled to $10,000/bot by the User on 2026-11-03.
+ * Since v49 each bot may carry its own allocation_usd (Money rules
+ * in the settings panel); this constant is only the fallback when a
+ * bot's allocation has not loaded, and the sim runner's seed (the
+ * simulator still seeds every sim book at $10,000 regardless of
+ * allocation, so sim-mode display keeps this base to match the
+ * book actually being traded).
  */
 export const START_EQUITY = 10000;
 
@@ -35,7 +41,9 @@ export interface OpenPosition {
 
 export interface BotStats {
   name: string;
-  /** Current equity: START_EQUITY + cumulative realized PnL from closes. */
+  /** The bot's effective allocation (v49) — its display book base. */
+  allocation: number;
+  /** Current equity: allocation + cumulative realized PnL from closes. */
   equity: number;
   /** Cumulative realized PnL from close events. */
   realized: number;
@@ -45,7 +53,7 @@ export interface BotStats {
   opens: number;
   /** Trade events seen (opens + closes). */
   trades: number;
-  /** Equity after each close, oldest → newest, starting at START_EQUITY. */
+  /** Equity after each close, oldest → newest, starting at allocation. */
   curve: number[];
   /** Worst peak-to-trough equity drop, in dollars (positive number). */
   maxDrawdown: number;
@@ -55,17 +63,18 @@ export interface BotStats {
   recentCloses: { ts: number; pnl: number }[];
 }
 
-function emptyStats(name: string): BotStats {
+function emptyStats(name: string, allocation: number): BotStats {
   return {
     name,
-    equity: START_EQUITY,
+    allocation,
+    equity: allocation,
     realized: 0,
     wins: 0,
     losses: 0,
     closes: 0,
     opens: 0,
     trades: 0,
-    curve: [START_EQUITY],
+    curve: [allocation],
     maxDrawdown: 0,
     openPositions: [],
     recentCloses: [],
@@ -80,9 +89,19 @@ function emptyStats(name: string): BotStats {
 export function computeStats(
   bots: BotConfig[],
   events: FleetEvent[],
+  /** Effective allocation_usd per bot codename (v49); absent or
+   *  invalid entries fall back to START_EQUITY. */
+  allocations?: ReadonlyMap<string, number>,
 ): Map<string, BotStats> {
   const map = new Map<string, BotStats>();
-  for (const bot of bots) map.set(bot.name, emptyStats(bot.name));
+  for (const bot of bots) {
+    const fetched = allocations?.get(bot.codename);
+    const allocation =
+      typeof fetched === "number" && Number.isFinite(fetched) && fetched > 0
+        ? fetched
+        : START_EQUITY;
+    map.set(bot.name, emptyStats(bot.name, allocation));
+  }
 
   const chronological = [...events].reverse();
   for (const event of chronological) {
@@ -109,7 +128,7 @@ export function computeStats(
       stats.trades += 1;
       const pnl = event.pnl ?? 0;
       stats.realized += pnl;
-      stats.equity = START_EQUITY + stats.realized;
+      stats.equity = stats.allocation + stats.realized;
       if (pnl > 0) stats.wins += 1;
       else if (pnl < 0) stats.losses += 1;
       stats.curve.push(stats.equity);

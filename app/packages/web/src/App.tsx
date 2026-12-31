@@ -151,7 +151,7 @@ export function describeControl(
   if (entry.scope === "fleet") {
     if (entry.action === "reset")
       return entry.reset?.status === "complete"
-        ? "🧹 TEAM DATA RESET — history wiped, books back to $10,000, team halted"
+        ? "🧹 TEAM DATA RESET — history wiped, books back to their allocations, team halted"
         : "🧹 TEAM DATA RESET — wiping history and books…";
     if (entry.action === "restart")
       return "🔄 ENGINE RESTART — reloading bot configs, positions kept";
@@ -242,6 +242,13 @@ const params = new URLSearchParams(window.location.search);
 
 export function App() {
   const [bots, setBots] = useState<BotConfig[]>([]);
+  // Per-bot allocation (v49/v51): effective allocation_usd per
+  // codename from GET /bots/:codename/params, used as each bot's
+  // display book base (equity = allocation + realized). Absent
+  // entries fall back to the $10,000 default in computeStats.
+  const [allocations, setAllocations] = useState<Map<string, number>>(
+    new Map(),
+  );
   const [botsError, setBotsError] = useState<string | null>(null);
   // Mode switch (Phase 5): the API-owned mode state (desired + the
   // engine's reported running mode). The header badge shows the
@@ -347,7 +354,16 @@ export function App() {
     () => new Map(bots.map((b) => [b.codename, b])),
     [bots],
   );
-  const stats = useMemo(() => computeStats(bots, events), [bots, events]);
+  // Sim books seed at $10,000 in the engine regardless of
+  // allocation_usd, so sim-mode display keeps the $10,000 base to
+  // match the book being traded; paper/connected use each bot's
+  // allocation.
+  const simMode =
+    (modeState?.running?.mode ?? modeState?.desired) === "sim";
+  const stats = useMemo(
+    () => computeStats(bots, events, simMode ? undefined : allocations),
+    [bots, events, allocations, simMode],
+  );
   const totals = useMemo(() => computeTotals(events), [events]);
   const nameForCodename = (codename: string): string =>
     botByCodename.get(codename)?.name ?? codename;
@@ -635,6 +651,45 @@ export function App() {
       clearInterval(timer);
     };
   }, [refetchKeysStatus]);
+
+  // Per-bot allocations (v51): fetched per bot from the params API
+  // once the bot list lands, refreshed on the same 60s cadence as
+  // the keys readout (a panel save also triggers an immediate
+  // refetch via Leaderboard's onParamsSaved). Best-effort: a failed
+  // fetch keeps the previous value, else the $10,000 fallback.
+  const refetchAllocations = useCallback((): void => {
+    for (const bot of bots) {
+      fetch(`${API_BASE}/bots/${bot.codename}/params`)
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.json() as Promise<{
+            values?: Record<string, unknown>;
+          }>;
+        })
+        .then((data) => {
+          const value = data.values?.allocation_usd;
+          if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+            return;
+          }
+          setAllocations((prev) =>
+            prev.get(bot.codename) === value
+              ? prev
+              : new Map(prev).set(bot.codename, value),
+          );
+        })
+        .catch(() => {
+          // Best-effort display base; fallback covers absence.
+        });
+    }
+  }, [bots]);
+
+  useEffect(() => {
+    refetchAllocations();
+    const timer = setInterval(refetchAllocations, 60_000);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [refetchAllocations]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1198,7 +1253,7 @@ export function App() {
           )}
         </section>
       ) : (
-        <Leaderboard bots={bots} stats={stats} haltedNames={haltedNames} apiBase={API_BASE} />
+        <Leaderboard bots={bots} stats={stats} haltedNames={haltedNames} apiBase={API_BASE} onParamsSaved={refetchAllocations} />
       )}
 
       <section className="feed" aria-label="Trade stream">
@@ -1503,7 +1558,8 @@ export function App() {
             <p className="confirm-text">
               This <strong>halts the whole team</strong>, wipes the trade
               history back to blank, and returns every bot's book to its{" "}
-              <strong>$10,000 starting amount</strong> — positions in the
+              <strong>allocation starting amount</strong> ($10,000 unless
+              changed in its settings) — positions in the
               app's books and realized P&amp;L counters are erased, and
               the per-bot state files are reinitialized. The team stays{" "}
               <strong>halted</strong> afterwards; nothing trades until you
@@ -1977,7 +2033,10 @@ function BuildingInspect({
 
       <div className="inspect-stats">
         <span>
-          Equity <strong>{fmtMoney(stats.equity)}</strong>
+          Equity{" "}
+          <strong>
+            {fmtMoney(stats.equity)} of {fmtMoney(stats.allocation)}
+          </strong>
         </span>
         <span>
           Realized{" "}

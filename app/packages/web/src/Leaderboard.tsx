@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { BotConfig } from "@fleet/shared/types";
-import { START_EQUITY, fmtMoney, type BotStats } from "./fleetState.js";
+import { fmtMoney, type BotStats } from "./fleetState.js";
 import { AvatarPicker, BotAvatar } from "./avatars.js";
 import { BotSettings } from "./BotSettings.js";
 
@@ -11,6 +11,8 @@ interface LeaderboardProps {
   haltedNames?: Set<string>;
   /** API base for the bot settings panel (v45). */
   apiBase: string;
+  /** Called after a settings save so allocation display refreshes. */
+  onParamsSaved?: () => void;
 }
 
 function Sparkline({ curve, color }: { curve: number[]; color: string }) {
@@ -49,11 +51,11 @@ function Sparkline({ curve, color }: { curve: number[]; color: string }) {
 }
 
 /**
- * Leaderboard tab: every bot ranked by net PnL % against the equal
- * $10,000 starting allocation. Clicking a row expands the bot's .md
- * philosophy and its currently open positions.
+ * Leaderboard tab: every bot ranked by net PnL % against its own
+ * allocation (v49; $10,000 default). Clicking a row expands the
+ * bot's .md philosophy and its currently open positions.
  */
-export function Leaderboard({ bots, stats, haltedNames, apiBase }: LeaderboardProps) {
+export function Leaderboard({ bots, stats, haltedNames, apiBase, onParamsSaved }: LeaderboardProps) {
   const [expanded, setExpanded] = useState<string | null>(null);
   const [pickerBot, setPickerBot] = useState<BotConfig | null>(null);
   const [settingsBot, setSettingsBot] = useState<BotConfig | null>(null);
@@ -63,9 +65,9 @@ export function Leaderboard({ bots, stats, haltedNames, apiBase }: LeaderboardPr
     .map((s) => ({
       stats: s,
       bot: botByName.get(s.name),
-      netPct: ((s.equity - START_EQUITY) / START_EQUITY) * 100,
+      netPct: (s.realized / s.allocation) * 100,
       winRate: s.closes > 0 ? (s.wins / s.closes) * 100 : null,
-      ddPct: (s.maxDrawdown / START_EQUITY) * 100,
+      ddPct: (s.maxDrawdown / s.allocation) * 100,
     }))
     .sort((a, b) => b.netPct - a.netPct);
 
@@ -147,7 +149,7 @@ export function Leaderboard({ bots, stats, haltedNames, apiBase }: LeaderboardPr
                 <td>{s.trades}</td>
                 <td>
                   {fmtMoney(s.equity)}
-                  <span className="lb-sub">of {fmtMoney(START_EQUITY)}</span>
+                  <span className="lb-sub">of {fmtMoney(s.allocation)}</span>
                 </td>
                 <td>
                   {fmtMoney(-s.maxDrawdown)}
@@ -227,8 +229,8 @@ export function Leaderboard({ bots, stats, haltedNames, apiBase }: LeaderboardPr
         </tbody>
       </table>
       <p className="hint">
-        Ranked by net PnL % — fair because every bot starts with the same{" "}
-        {fmtMoney(START_EQUITY)}. Click a bot for its philosophy and open
+        Ranked by net PnL % against each bot's own allocation. Click a
+        bot for its philosophy and open
         positions. Figures accumulate from when this page connected (no
         history API yet).
       </p>
@@ -240,6 +242,7 @@ export function Leaderboard({ bots, stats, haltedNames, apiBase }: LeaderboardPr
           bot={settingsBot}
           apiBase={apiBase}
           onClose={() => setSettingsBot(null)}
+          onSaved={onParamsSaved}
         />
       )}
     </div>

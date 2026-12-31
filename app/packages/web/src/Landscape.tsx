@@ -111,20 +111,27 @@ export function meteorCountFor(intensity: number, smallScreen = false): number {
   );
 }
 const PLINTH_TOP = 0.35;
-const BASE_TOWER_H = 3.9; // tower height when equity == START_EQUITY
+const BASE_TOWER_H = 3.9; // tower height when equity == the bot's allocation
 
 /**
- * Building height encodes balance:
+ * Building height encodes balance relative to the bot's own
+ * allocation (v49/v51):
  *
- *     h = BASE_TOWER_H × (equity / START_EQUITY) ^ 0.75
+ *     h = BASE_TOWER_H × (equity / allocation) ^ 0.75
  *
- * The 0.75 power compresses the spread — a bot with 2× another bot's
- * balance stands 2^0.75 ≈ 1.68× taller instead of a full 2× — so rich
- * bots loom without dwarfing the city. The equity ratio is clamped to
- * [0.15, 4] so heights stay sane whatever the stream does.
+ * Relative performance is the visual: a $1,000-allocation bot at
+ * $1,121 stands the same height as a $10,000 bot at $11,210, not as
+ * a stub beside it. Name plates still show true dollars. The 0.75
+ * power compresses the spread — a bot up 2× its allocation stands
+ * 2^0.75 ≈ 1.68× base height instead of a full 2×. The ratio is
+ * clamped to [0.15, 4] so heights stay sane whatever the stream does.
  */
-export function heightForEquity(equity: number): number {
-  const ratio = Math.min(4, Math.max(0.15, equity / START_EQUITY));
+export function heightForEquity(
+  equity: number,
+  allocation: number = START_EQUITY,
+): number {
+  const base = allocation > 0 ? allocation : START_EQUITY;
+  const ratio = Math.min(4, Math.max(0.15, equity / base));
   return BASE_TOWER_H * Math.pow(ratio, 0.75);
 }
 
@@ -148,9 +155,15 @@ export function applyHeightCap(heights: number[]): number[] {
   return heights.map((h) => Math.min(h, ceiling));
 }
 
-/** Formula heights for a row of equities, relative cap applied. */
-export function cappedHeightsForEquities(equities: number[]): number[] {
-  return applyHeightCap(equities.map(heightForEquity));
+/** Formula heights for a row of equities (each against its own
+ *  allocation when supplied), relative cap applied. */
+export function cappedHeightsForEquities(
+  equities: number[],
+  allocations?: number[],
+): number[] {
+  return applyHeightCap(
+    equities.map((equity, i) => heightForEquity(equity, allocations?.[i])),
+  );
 }
 
 /**
@@ -1929,7 +1942,15 @@ export function Landscape({
             ? (DEMO_EQUITIES[b.bot.codename.toLowerCase()] ?? realEquity)
             : realEquity;
         });
-        const cappedHeights = cappedHeightsForEquities(displayEquities);
+        const displayAllocations = buildings.map((b) => {
+          if (demoHeights) return START_EQUITY;
+          const stats = statsRef.current.get(b.bot.name);
+          return stats ? stats.allocation : START_EQUITY;
+        });
+        const cappedHeights = cappedHeightsForEquities(
+          displayEquities,
+          displayAllocations,
+        );
         buildings.forEach((b, i) => {
           const stats = statsRef.current.get(b.bot.name);
           const equity = displayEquities[i]!;
