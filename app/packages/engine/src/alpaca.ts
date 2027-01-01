@@ -86,8 +86,14 @@ export interface AlpacaClientLike {
     limitPrice?: number;
   }): Promise<AlpacaOrder>;
   cancelOrder(id: string): Promise<void>;
-  /** Liquidate the entire position in `symbol` at market. */
-  closePosition(symbol: string): Promise<AlpacaOrder>;
+  /**
+   * Close a position at market. With `qty`, closes exactly that many
+   * shares/contracts (the bot's tracked quantity — required for
+   * options on Schwab, where the account may hold the same contract
+   * outside the bot); without it, liquidates the entire position
+   * (legacy equity behavior).
+   */
+  closePosition(symbol: string, qty?: number): Promise<AlpacaOrder>;
   /** Daily bars from `startISO`, ascending by session date. */
   getDailyBars(symbol: string, startISO: string): Promise<DailyBar[]>;
   getLatestPrice(symbol: string): Promise<number>;
@@ -273,8 +279,29 @@ export function createAlpacaClient(): AlpacaClientLike | null {
       await client.cancelOrder(id as never);
     },
 
-    async closePosition(symbol: string) {
-      const raw = (await client.closePosition(symbol as never)) as RawOrder;
+    async closePosition(symbol: string, qty?: number) {
+      if (qty === undefined) {
+        const raw = (await client.closePosition(symbol as never)) as RawOrder;
+        return toOrder(raw);
+      }
+      // Quantity-sized close (v53): a market order for exactly the
+      // tracked quantity, opposite the position's sign. Refuses to
+      // close more than is held (a flip through zero).
+      const positions = (await client.getPositions()) as RawPosition[];
+      const position = positions.find((p) => p.symbol === symbol);
+      const held = position ? Number(position.qty) : 0;
+      if (held === 0 || qty <= 0 || qty > Math.abs(held)) {
+        throw new Error(
+          `Alpaca venue: refusing to close ${qty} of ${symbol} against a held position of ${held}.`,
+        );
+      }
+      const raw = (await client.createOrder({
+        symbol,
+        qty,
+        side: held > 0 ? "sell" : "buy",
+        type: "market",
+        time_in_force: "day",
+      } as never)) as RawOrder;
       return toOrder(raw);
     },
 

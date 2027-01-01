@@ -1027,7 +1027,10 @@ export function startVegaTrader(
       pnl: null,
       reason: decisionReason,
     });
-    const order = await client.closePosition(contractSymbol);
+    // v53: quantity-sized to his tracked contracts — on Schwab the
+    // account may hold the same contract outside the bot, and a
+    // full-position close would sell the User's contracts too.
+    const order = await client.closePosition(contractSymbol, pos.qty);
     state.pendingExits.push({
       orderId: order.id,
       contractSymbol,
@@ -1523,28 +1526,33 @@ export function startVegaTrader(
           for (const pos of positions) {
             if (!isHers(pos.symbol)) continue;
             const tracked = state.contracts[pos.symbol];
+            // v53: liquidate only what his own book tracks, sized to
+            // the tracked quantity. An untracked contract on a
+            // shared live account is the User's, not his to close.
+            if (!tracked) continue;
             try {
-              const order = await client.closePosition(pos.symbol);
+              const order = await client.closePosition(
+                pos.symbol,
+                tracked.qty,
+              );
               state.pendingExits.push({
                 orderId: order.id,
                 contractSymbol: pos.symbol,
-                qty: pos.qty,
-                entryPremium: tracked?.entryPremium ?? pos.avgEntryPrice,
-                decisionId: tracked?.decisionId ?? "liquidation",
+                qty: tracked.qty,
+                entryPremium: tracked.entryPremium,
+                decisionId: tracked.decisionId,
                 trigger: "KILL + LIQUIDATE",
               });
               closed.push({
                 codename: bot.codename,
                 symbol: pos.symbol,
-                qty: pos.qty,
+                qty: tracked.qty,
                 price: round2(pos.currentPrice),
-                pnl: tracked
-                  ? round2(
-                      (pos.currentPrice - tracked.entryPremium) *
-                        pos.qty *
-                        100,
-                    )
-                  : null,
+                pnl: round2(
+                  (pos.currentPrice - tracked.entryPremium) *
+                    tracked.qty *
+                    100,
+                ),
               });
             } catch (err) {
               failed.push({
@@ -1575,6 +1583,10 @@ export function startVegaTrader(
     const positions = await client.getPositions();
     for (const pos of positions) {
       if (!isHers(pos.symbol)) continue;
+      // He only ever holds LONG contracts; a short position in a
+      // pool contract is someone else's (Wesley's wheel, or the
+      // User's own) and is never adopted.
+      if (pos.qty <= 0) continue;
       if (
         !state.contracts[pos.symbol] &&
         !state.pendingExits.some((p) => p.contractSymbol === pos.symbol)

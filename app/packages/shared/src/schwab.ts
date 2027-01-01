@@ -341,6 +341,12 @@ export function buildSchwabAuthUrl(
 // Order payloads
 // ---------------------------------------------------------------------------
 
+export type SchwabOptionInstruction =
+  | "BUY_TO_OPEN"
+  | "SELL_TO_CLOSE"
+  | "SELL_TO_OPEN"
+  | "BUY_TO_CLOSE";
+
 export interface SchwabOrderBody {
   orderType: "MARKET" | "LIMIT";
   session: "NORMAL";
@@ -348,9 +354,9 @@ export interface SchwabOrderBody {
   orderStrategyType: "SINGLE";
   price?: string;
   orderLegCollection: {
-    instruction: "BUY" | "SELL";
+    instruction: "BUY" | "SELL" | SchwabOptionInstruction;
     quantity: number;
-    instrument: { symbol: string; assetType: "EQUITY" };
+    instrument: { symbol: string; assetType: "EQUITY" | "OPTION" };
   }[];
 }
 
@@ -389,6 +395,90 @@ export function buildEquityOrderBody(input: {
   };
 }
 
+/**
+ * Option symbology (v53). Internally (Alpaca / runners / state files)
+ * contracts use the compact OCC form, e.g. `AMD261120C00150000`.
+ * Schwab's Trader API uses the OSI form: the underlying padded with
+ * spaces to 6 characters, then YYMMDD, C/P, and the strike × 1000 in
+ * 8 digits — e.g. `AMD   261120C00150000` (Schwab Place Order
+ * Samples: "Underlying Symbol (6 characters including spaces) |
+ * Expiration (6) | Call/Put (1) | Strike Price (5+3=8)").
+ */
+const COMPACT_OCC_PATTERN = /^([A-Z.]{1,6})(\d{6}[CP]\d{8})$/;
+const SCHWAB_OPTION_PATTERN = /^([A-Z.]{1,6}) *(\d{6}[CP]\d{8})$/;
+
+/** Compact OCC → Schwab OSI symbol; null when not an option symbol. */
+export function occToSchwabOptionSymbol(symbol: string): string | null {
+  const m = COMPACT_OCC_PATTERN.exec(symbol.trim().toUpperCase());
+  if (!m) return null;
+  return `${m[1]!.padEnd(6, " ")}${m[2]!}`;
+}
+
+/**
+ * Schwab OSI (or already-compact OCC) → compact OCC; null when the
+ * symbol is not an option contract in either form.
+ */
+export function schwabOptionSymbolToOcc(symbol: string): string | null {
+  const m = SCHWAB_OPTION_PATTERN.exec(symbol.trim().toUpperCase());
+  if (!m) return null;
+  return `${m[1]!}${m[2]!}`;
+}
+
+/** True for an option contract symbol in compact OCC or Schwab OSI form. */
+export function isOptionContractSymbol(symbol: string): boolean {
+  return schwabOptionSymbolToOcc(symbol) !== null;
+}
+
+/**
+ * Build Schwab's documented single-leg option order body. The symbol
+ * may be given compact (OCC) or spaced (OSI); it is sent in OSI form
+ * with assetType OPTION and an explicit open/close instruction —
+ * Schwab rejects plain BUY/SELL on options. LIMIT orders require
+ * `limitPrice` (per share, 2-decimal string); MARKET omits `price`.
+ */
+export function buildOptionOrderBody(input: {
+  symbol: string;
+  instruction: SchwabOptionInstruction;
+  qty: number;
+  type: "market" | "limit";
+  limitPrice?: number;
+}): SchwabOrderBody {
+  const occ = schwabOptionSymbolToOcc(input.symbol);
+  if (occ === null) {
+    throw new SchwabError(
+      0,
+      `buildOptionOrderBody: "${input.symbol}" is not an option contract symbol`,
+    );
+  }
+  if (!Number.isInteger(input.qty) || input.qty <= 0) {
+    throw new SchwabError(
+      0,
+      `buildOptionOrderBody: qty must be a positive whole number of contracts (got ${input.qty})`,
+    );
+  }
+  const isLimit = input.type === "limit";
+  if (isLimit && (input.limitPrice === undefined || !Number.isFinite(input.limitPrice))) {
+    throw new SchwabError(0, "buildOptionOrderBody: limitPrice is required for LIMIT orders");
+  }
+  return {
+    orderType: isLimit ? "LIMIT" : "MARKET",
+    session: "NORMAL",
+    duration: "DAY",
+    orderStrategyType: "SINGLE",
+    ...(isLimit ? { price: (input.limitPrice as number).toFixed(2) } : {}),
+    orderLegCollection: [
+      {
+        instruction: input.instruction,
+        quantity: input.qty,
+        instrument: {
+          symbol: occToSchwabOptionSymbol(occ) as string,
+          assetType: "OPTION",
+        },
+      },
+    ],
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Raw response shapes (mapped from Schwab JSON)
 // ---------------------------------------------------------------------------
@@ -401,6 +491,8 @@ export interface SchwabAccountNumber {
 export interface SchwabPositionRaw {
   symbol: string;
   assetType: string;
+  /** Option positions carry the underlying equity symbol here. */
+  underlyingSymbol: string | null;
   longQuantity: number;
   shortQuantity: number;
   averagePrice: number;
@@ -538,6 +630,10 @@ function mapAccountSummary(raw: unknown): SchwabAccountSummary {
     return {
       symbol: typeof instrument.symbol === "string" ? instrument.symbol : "",
       assetType: typeof instrument.assetType === "string" ? instrument.assetType : "",
+      underlyingSymbol:
+        typeof instrument.underlyingSymbol === "string"
+          ? instrument.underlyingSymbol
+          : null,
       longQuantity: toFiniteNumber(pos.longQuantity),
       shortQuantity: toFiniteNumber(pos.shortQuantity),
       averagePrice: toFiniteNumber(pos.averagePrice),

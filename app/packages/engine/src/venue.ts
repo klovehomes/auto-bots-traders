@@ -11,10 +11,16 @@ import type { BotConfig, FleetMode } from "@fleet/shared";
  * WHERE a bot may trade, the Risk Gate still decides WHETHER any
  * given order flow runs at all.
  *
- * Per-bot go-live is Keith's call, expressed through the bot file's
- * own fields: `broker` picks the venue and `mode` (capped by the
- * fleet MODE, which is the ceiling) decides whether a live venue
+ * Per-bot go-live is the User's call, expressed through the bot
+ * file's own fields: `broker` picks the venue and `mode` (capped by
+ * the fleet MODE, which is the ceiling) decides whether a live venue
  * may serve the bot at all.
+ *
+ * v53: Vega/Wesley are no longer refused here — the Schwab options
+ * order mapping exists (engine/src/schwab.ts), so they pass through
+ * the same CONNECTED-effective-mode gate as Trendia/Snapback.
+ * PolyCrypt9000 stays excluded (no crypto/prediction markets at
+ * Schwab).
  */
 
 export const MODE_RANK: Record<FleetMode, number> = {
@@ -80,16 +86,6 @@ export function resolveBotVenue(
       reason:
         "PolyCrypt9000 is excluded from Schwab entirely — Schwab offers " +
         "no crypto or prediction markets, so this bot cannot trade on Schwab.",
-    };
-  }
-
-  if (codename === "vega" || codename === "wesley") {
-    return {
-      venue: "schwab",
-      ok: false,
-      reason:
-        "Schwab options contract mapping is not yet verified for Vega/Wesley, " +
-        `so Schwab assignment is refused for ${bot.name}.`,
     };
   }
 

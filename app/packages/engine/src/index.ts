@@ -247,13 +247,14 @@ async function main(): Promise<void> {
     // Weather still reads the paper feed (display only, no orders).
     startWeather(createAlpacaClient());
 
-    // v37 (Schwab): the guardrail above still covers every bot EXCEPT
-    // a Trendia/Snapback that Keith has individually sent live — the
-    // bot file's broker/mode fields are that per-bot go-live call
-    // (broker: schwab, mode: connected; the fleet MODE here is
-    // connected, so the ceiling allows it). Each such bot is gated by
-    // resolveBotVenue, needs an authorized Schwab connection, and
-    // then runs its real runner with Schwab execution + Alpaca
+    // v37 (Schwab), v53 (options): the guardrail above still covers
+    // every bot EXCEPT one the User has individually sent live —
+    // Trendia/Snapback (equities) and Vega/Wesley (options) alike.
+    // The bot file's broker/mode fields are that per-bot go-live
+    // call (broker: schwab, mode: connected; the fleet MODE here is
+    // connected, so the ceiling allows it). Each such bot is gated
+    // by resolveBotVenue, needs an authorized Schwab connection,
+    // and then runs its real runner with Schwab execution + Alpaca
     // market data behind the same Risk Gate control router.
     const router = createControlRouter(control);
     const liveStarted: string[] = [];
@@ -271,7 +272,12 @@ async function main(): Promise<void> {
         ts: new Date().toISOString(),
       });
     };
-    for (const codename of [TRENDIA_CODENAME, SNAPBACK_CODENAME]) {
+    for (const codename of [
+      TRENDIA_CODENAME,
+      SNAPBACK_CODENAME,
+      VEGA_CODENAME,
+      WESLEY_CODENAME,
+    ]) {
       const bot = active.find((b) => b.codename === codename);
       if (!bot) continue;
       if ((bot.broker ?? "").trim().toLowerCase() !== "schwab") continue;
@@ -302,12 +308,30 @@ async function main(): Promise<void> {
           postEvent,
           router.forBots([TRENDIA_CODENAME]),
         );
-      } else {
+      } else if (codename === SNAPBACK_CODENAME) {
         startSnapbackTrader(
           bot,
           executionClient,
           postEvent,
           router.forBots([SNAPBACK_CODENAME]),
+        );
+      } else if (codename === VEGA_CODENAME) {
+        // Live means live: shadow is forced off here regardless of
+        // VEGA_SHADOW, or a connected Vega would silently place no
+        // orders while looking live.
+        startVegaTrader(
+          bot,
+          executionClient,
+          postEvent,
+          router.forBots([VEGA_CODENAME]),
+          { shadow: false },
+        );
+      } else {
+        startWesleyTrader(
+          bot,
+          executionClient,
+          postEvent,
+          router.forBots([WESLEY_CODENAME]),
         );
       }
       liveStarted.push(codename);
@@ -396,14 +420,14 @@ async function main(): Promise<void> {
     for (const [codename, start] of alpacaBots) {
       const bot = byCodename(codename);
       if (!bot) continue;
-      // v37 (Schwab): Trendia/Snapback carry their venue in the bot
-      // file's broker field — Keith's per-bot call. A bot assigned to
-      // Schwab can never be served in paper mode (Schwab is a live
-      // venue and the fleet MODE here is the ceiling), so it does NOT
-      // start on Alpaca: it gets its NO-TRADE record and falls into
-      // the simulator `others` set below, exactly like the
-      // missing-keys path. Vega/Wesley are not venue-checked here.
-      if (codename === TRENDIA_CODENAME || codename === SNAPBACK_CODENAME) {
+      // v37 (Schwab), v53 (options): every bot carries its venue in
+      // the bot file's broker field — the User's per-bot call. A bot
+      // assigned to Schwab can never be served in paper mode (Schwab
+      // is a live venue and the fleet MODE here is the ceiling), so
+      // it does NOT start on Alpaca: it gets its NO-TRADE record and
+      // falls into the simulator `others` set below, exactly like
+      // the missing-keys path.
+      {
         const resolution = resolveBotVenue(bot, mode);
         if (resolution.venue === "schwab" && !resolution.ok) {
           notePaperUnavailable(
