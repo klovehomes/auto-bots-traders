@@ -18,6 +18,7 @@ import {
 import { checkAlpacaPaperConnection, createAlpacaClient } from "./alpaca.js";
 import { createControlClient, type ControlClient } from "./control.js";
 import { createKalshiClient } from "./kalshi.js";
+import { coinbaseKeysConfigured, createCoinbaseClient } from "./coinbase.js";
 import { createModeSupervisor, resolveBootMode } from "./mode.js";
 import { createControlRouter, startPaperTrader } from "./paper.js";
 import { startPolyCryptTrader } from "./polycrypt.js";
@@ -28,7 +29,7 @@ import {
 import { startSimulator, type SimSpyProbe } from "./sim.js";
 import { startSnapbackTrader } from "./snapback.js";
 import { startVegaTrader } from "./vega.js";
-import { resolveBotVenue } from "./venue.js";
+import { resolveBotVenue, resolveCoinbaseLive } from "./venue.js";
 import { startWeatherService } from "./weather.js";
 import { startWesleyTrader } from "./wesley.js";
 
@@ -337,6 +338,38 @@ async function main(): Promise<void> {
       liveStarted.push(codename);
       console.log(`[engine] ⚠ ${bot.name} is LIVE on Schwab (CONNECTED)`);
     }
+    // v54: PolyCrypt9000's crypto sleeve live on Coinbase — only
+    // when every gate layer agrees (CONNECTED ceiling, her own
+    // mode connected, COINBASE_LIVE_ENABLED=true, keys present).
+    // Her prediction sleeve stays Kalshi demo / Polymarket shadow;
+    // the allocation ceiling and kill switch apply as in paper.
+    const polycryptLive = active.find((b) => b.codename === POLYCRYPT_CODENAME);
+    if (polycryptLive) {
+      const gate = resolveCoinbaseLive(
+        polycryptLive,
+        mode,
+        process.env,
+        coinbaseKeysConfigured(),
+      );
+      const coinbase = gate.ok ? createCoinbaseClient() : null;
+      if (gate.ok && coinbase) {
+        startPolyCryptTrader(
+          polycryptLive,
+          { alpaca: createAlpacaClient(), kalshi: createKalshiClient(), coinbase },
+          postEvent,
+          router.forBots([POLYCRYPT_CODENAME]),
+        );
+        liveStarted.push(POLYCRYPT_CODENAME);
+        console.log(
+          `[engine] ⚠ ${polycryptLive.name} crypto sleeve is LIVE on Coinbase (CONNECTED) — Snapback-style hourly mean reversion`,
+        );
+      } else {
+        noteConnectedUnavailable(
+          polycryptLive,
+          gate.reason ?? "Coinbase live gate did not pass.",
+        );
+      }
+    }
     const emitterBots = active.filter((b) => !liveStarted.includes(b.codename));
     if (emitterBots.length > 0) {
       startTestEmitter(emitterBots);
@@ -453,7 +486,7 @@ async function main(): Promise<void> {
       // surfaces inside her runner as sleeve-level NO-TRADE records.
       startPolyCryptTrader(
         polycrypt,
-        { alpaca: alpacaClient, kalshi: kalshiClient },
+        { alpaca: alpacaClient, kalshi: kalshiClient, coinbase: null },
         postEvent,
         router.forBots([POLYCRYPT_CODENAME]),
       );

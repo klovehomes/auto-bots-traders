@@ -94,7 +94,8 @@ const polyBot: BotConfig = {
   broker: "polymarket (shadow first) + alpaca (crypto paper)",
   strategy: "prediction_mispricing + crypto_breakout",
   viz: { color: "#fbbf24", form: "avatar_disc", avatar_accessory: "robot antenna" },
-  rules: {},
+  // v54: breakout scenarios opt out of the new mean-reversion default.
+  rules: { crypto_mean_reversion_enabled: false },
   risk: { max_daily_loss_pct: "2.5 (the whole bot — both sleeves combined under one Risk Gate cap)" },
   philosophy: "",
   sourcePath: "bots/polycrypt9000.md",

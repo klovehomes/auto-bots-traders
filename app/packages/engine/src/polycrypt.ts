@@ -13,6 +13,15 @@ import {
   explicitAllocationUsd,
 } from "./allocation.js";
 import type { AlpacaClientLike, AlpacaOrder } from "./alpaca.js";
+import {
+  coinbaseProductId,
+  type CoinbaseClientLike,
+} from "./coinbase.js";
+import {
+  evaluateCryptoMeanReversionEntry,
+  evaluateCryptoMeanReversionExit,
+  type CryptoMeanReversionParams,
+} from "./crypto-mean-reversion.js";
 import type { KalshiClientLike, KalshiMarket } from "./kalshi.js";
 import type { PaperControl } from "./paper.js";
 import {
@@ -127,6 +136,13 @@ export interface PolyCryptDeps {
 export interface PolyCryptClients {
   alpaca: AlpacaClientLike | null;
   kalshi: KalshiClientLike | null;
+  /**
+   * LIVE Coinbase client (v54/PM16). Non-null only when the
+   * Coinbase live gate passed (CONNECTED ceiling + bot mode
+   * connected + COINBASE_LIVE_ENABLED + keys); when present the
+   * crypto sleeve trades live spot instead of Alpaca paper.
+   */
+  coinbase?: CoinbaseClientLike | null;
 }
 
 interface CryptoPosition {
@@ -138,6 +154,14 @@ interface CryptoPosition {
   entryAtr: number;
   entryDate: string;
   decisionId: string;
+  /** Venue that holds the position; absent in older state = alpaca. */
+  venue?: "alpaca" | "coinbase";
+  /** Strategy that opened it; absent in older state = breakout. */
+  entryKind?: "breakout" | "mean-reversion";
+  /** ISO entry fill time (max-hold-hours clock). */
+  entryTime?: string;
+  /** Entered below the hourly mean (mean-exit guard). */
+  entryBelowMean?: boolean;
 }
 
 interface KalshiPosition {
@@ -164,6 +188,11 @@ interface PendingCryptoOrder {
   entryAtr: number;
   trigger: string | null;
   entryPrice: number | null;
+  venue?: "alpaca" | "coinbase";
+  entryKind?: "breakout" | "mean-reversion";
+  entryBelowMean?: boolean;
+  /** USD amount of a Coinbase quote_size buy (deployed-capital read). */
+  usdAmount?: number;
 }
 
 interface PendingKalshiOrder {
@@ -414,6 +443,9 @@ export function startPolyCryptTrader(
 ): void {
   const now = deps.now ?? (() => new Date());
   const { alpaca, kalshi } = clients;
+  const coinbase = clients.coinbase ?? null;
+  const cryptoLive = coinbase !== null;
+  const cryptoLabel = cryptoLive ? "LIVE (Coinbase)" : "PAPER";
   // v45: adjustable params from the shared schema.
   const p = readBotParams(bot);
   const params = {
@@ -434,6 +466,21 @@ export function startPolyCryptTrader(
     carryMinVolume: Number(p.carry_min_volume),
     donchianPeriod: Number(p.donchian_period),
     trailAtrMultiple: Number(p.trail_atr_multiple),
+    cryptoMeanReversionEnabled: p.crypto_mean_reversion_enabled === true,
+    cryptoMinNotional: Number(p.crypto_min_notional),
+  };
+  const mrParams: CryptoMeanReversionParams = {
+    zEntry: Number(p.crypto_z_entry),
+    rsiPeriod: Number(p.crypto_rsi_period),
+    rsiEntry: Number(p.crypto_rsi_entry),
+    meanPeriod: Number(p.crypto_mean_period),
+    meanExitZ: Number(p.crypto_mean_exit_z),
+    takeProfitPct: Number(p.crypto_take_profit_pct),
+    stopLossPct: Number(p.crypto_stop_loss_pct),
+    maxHoldHours: Number(p.crypto_max_hold_hours),
+    trendFilterEnabled: p.crypto_trend_filter_enabled === true,
+    trendPeriod: Number(p.crypto_trend_period),
+    homingPigeonEnabled: p.crypto_homing_pigeon_enabled === true,
   };
   const statePath =
     deps.statePath ??
@@ -562,7 +609,7 @@ export function startPolyCryptTrader(
     ) +
     state.pendingCrypto
       .filter((o) => o.kind === "entry")
-      .reduce((sum, o) => sum + o.qty * (o.entryPrice ?? 0), 0) +
+      .reduce((sum, o) => sum + (o.usdAmount ?? o.qty * (o.entryPrice ?? 0)), 0) +
     state.pendingKalshi
       .filter((o) => o.kind === "entry")
       .reduce((sum, o) => sum + o.count * o.price, 0);
@@ -601,8 +648,13 @@ export function startPolyCryptTrader(
   };
 
   const paramsSnapshot = (): string =>
-    `params snapshot: allocation ${money(params.allocationUsd)}, 50/50 sleeves under one cap — crypto: Donchian(${params.donchianPeriod}) hourly breakout + volume/ATR confirmation, ` +
-    `${params.trailAtrMultiple}× ATR(${ATR_PERIOD}) trailing stop, max ${params.cryptoMaxPositionPct}% per position, max ${params.cryptoMaxPositions} positions; ` +
+    `params snapshot: allocation ${money(params.allocationUsd)}, 50/50 sleeves under one cap — crypto (${cryptoLive ? "Coinbase LIVE spot" : "Alpaca paper"}): ` +
+    (params.cryptoMeanReversionEnabled
+      ? `Snapback-style mean reversion on hourly bars — entry z < ${mrParams.zEntry} on the ${mrParams.meanPeriod}-hour mean or RSI(${mrParams.rsiPeriod}) < ${mrParams.rsiEntry}` +
+        `${mrParams.homingPigeonEnabled ? " or confirmed homing pigeon" : ""}${mrParams.trendFilterEnabled ? `, only above the ${mrParams.trendPeriod}-hour average` : ""}; ` +
+        `exits: mean overshoot z ≥ ${mrParams.meanExitZ}, take profit ${mrParams.takeProfitPct}%, stop ${mrParams.stopLossPct}%, max hold ${mrParams.maxHoldHours}h; `
+      : `Donchian(${params.donchianPeriod}) hourly breakout + volume/ATR confirmation, ${params.trailAtrMultiple}× ATR(${ATR_PERIOD}) trailing stop; `) +
+    `max ${params.cryptoMaxPositionPct}% per position, max ${params.cryptoMaxPositions} positions, min purchase ${money(params.cryptoMinNotional)}; ` +
     `prediction (Kalshi demo): edge ≥ ${params.edgeMinPoints}pts vs last-traded anchor, Kelly ${params.kellyFraction}×${params.kellyHaircut}, max ${params.predictionMaxPositionPct}% per position / ` +
     `${params.exposureCapPct}% per market, max ${params.predictionMaxPositions} positions, skip <24h to close; ` +
     `carry: YES/NO ${pct(params.carryPriceMin)}–${pct(params.carryPriceMax)} band, closes ${CARRY_MIN_HOURS_TO_CLOSE}h–${params.carryMaxDaysToClose}d, spread ≤${Math.round(params.carryMaxSpread * 100)}pts, volume ≥${params.carryMinVolume.toLocaleString("en-US")} (demo-calibrated gates), flat ${params.predictionMaxPositionPct}% cap sizing; Polymarket sleeve SHADOW (no paper venue); ` +
@@ -621,64 +673,103 @@ export function startPolyCryptTrader(
 
   // ---------------------------------------------------------------- crypto
 
+  // Crypto venue helpers (v54/PM16): one strategy/sizing/guard path,
+  // two execution venues — Alpaca paper by default, Coinbase LIVE
+  // spot only when the live gate constructed a client. Exits always
+  // sell the tracked quantity, never the account balance.
+  const cryptoVenueAvailable = (): boolean => cryptoLive || alpaca !== null;
+
+  async function cryptoLatestPrice(pair: string): Promise<number> {
+    if (coinbase) return coinbase.getLatestPrice(coinbaseProductId(pair));
+    return alpaca!.getCryptoLatestPrice(pair);
+  }
+
+  async function cryptoHourlyBars(pair: string, startISO: string): Promise<TimedBar[]> {
+    if (coinbase) return coinbase.getHourlyCandles(coinbaseProductId(pair), startISO);
+    return alpaca!.getCryptoBars(pair, startISO);
+  }
+
   async function pollCryptoPending(): Promise<void> {
-    if (!alpaca) return;
     for (const p of [...state.pendingCrypto]) {
-      let order: AlpacaOrder;
+      const venue = p.venue ?? "alpaca";
+      let status: string;
+      let filledQty: number;
+      let filledAvgPrice: number | null;
       try {
-        order = await alpaca.getOrder(p.orderId);
+        if (venue === "coinbase") {
+          if (!coinbase) continue;
+          const order = await coinbase.getOrder(p.orderId);
+          status = order.status.toLowerCase();
+          filledQty = order.filledQty;
+          filledAvgPrice = order.filledAvgPrice;
+        } else {
+          if (!alpaca) continue;
+          const order = await alpaca.getOrder(p.orderId);
+          status = order.status;
+          filledQty = order.filledQty;
+          filledAvgPrice = order.filledAvgPrice;
+        }
       } catch {
         continue;
       }
-      const terminal = ["canceled", "cancelled", "expired", "rejected"].includes(
-        order.status,
+      const label = venue === "coinbase" ? "LIVE (Coinbase)" : "PAPER";
+      const terminal = ["canceled", "cancelled", "expired", "rejected", "failed"].includes(
+        status,
       );
-      if (
-        order.filledQty > 0 &&
-        order.filledAvgPrice !== null &&
-        (order.status === "filled" || terminal)
-      ) {
+      const done = ["filled", "executed"].includes(status) || terminal;
+      if (filledQty > 0 && filledAvgPrice !== null && done) {
         state.pendingCrypto = state.pendingCrypto.filter(
           (x) => x.orderId !== p.orderId,
         );
         if (p.kind === "entry") {
           state.crypto[p.pair] = {
             pair: p.pair,
-            qty: order.filledQty,
-            entryPrice: order.filledAvgPrice,
-            peak: order.filledAvgPrice,
+            qty: filledQty,
+            entryPrice: filledAvgPrice,
+            peak: filledAvgPrice,
             entryAtr: p.entryAtr,
             entryDate: etDate(now()),
             decisionId: p.decisionId,
+            venue,
+            entryKind: p.entryKind ?? "breakout",
+            entryTime: now().toISOString(),
+            entryBelowMean: p.entryBelowMean ?? false,
           };
           emit(
             {
               type: "open",
               symbol: p.pair,
               side: "buy",
-              qty: order.filledQty,
-              price: round2(order.filledAvgPrice),
+              qty: filledQty,
+              price: round2(filledAvgPrice),
               pnl: null,
-              reason: `PAPER · crypto entry filled @ ${money(order.filledAvgPrice)} — ${order.filledQty} × ${p.pair} on the Alpaca paper account; trailing stop armed at peak − ${params.trailAtrMultiple}× ATR ${money(p.entryAtr)}`,
+              reason:
+                `${label} · crypto entry filled @ ${money(filledAvgPrice)} — ${filledQty} × ${p.pair} ` +
+                (venue === "coinbase"
+                  ? `on the Coinbase live account`
+                  : `on the Alpaca paper account`) +
+                (p.entryKind === "mean-reversion"
+                  ? `; mean-reversion exits armed (mean overshoot z ≥ ${mrParams.meanExitZ}, take profit ${mrParams.takeProfitPct}%, stop ${mrParams.stopLossPct}%, max hold ${mrParams.maxHoldHours}h)`
+                  : `; trailing stop armed at peak − ${params.trailAtrMultiple}× ATR ${money(p.entryAtr)}`),
             },
             p.decisionId,
           );
         } else {
           const pos = state.crypto[p.pair];
-          const entryPrice = p.entryPrice ?? pos?.entryPrice ?? order.filledAvgPrice;
-          const pnl = round2((order.filledAvgPrice - entryPrice) * order.filledQty);
+          const entryPrice = p.entryPrice ?? pos?.entryPrice ?? filledAvgPrice;
+          const pnl = round2((filledAvgPrice - entryPrice) * filledQty);
           addRealized("crypto", pnl);
-          if (pos && order.filledQty >= pos.qty) delete state.crypto[p.pair];
-          else if (pos) pos.qty = roundQty(pos.qty - order.filledQty);
+          if (pos && filledQty >= pos.qty) delete state.crypto[p.pair];
+          else if (pos) pos.qty = roundQty(pos.qty - filledQty);
           emit(
             {
               type: "close",
               symbol: p.pair,
               side: "sell",
-              qty: order.filledQty,
-              price: round2(order.filledAvgPrice),
+              qty: filledQty,
+              price: round2(filledAvgPrice),
               pnl,
-              reason: `PAPER · crypto exit filled @ ${money(order.filledAvgPrice)} — ${p.trigger ?? "exit"}`,
+              reason: `${label} · crypto exit filled @ ${money(filledAvgPrice)} — ${p.trigger ?? "exit"}`,
             },
             p.decisionId,
           );
@@ -698,7 +789,7 @@ export function startPolyCryptTrader(
             qty: p.qty,
             price: null,
             pnl: null,
-            reason: `PAPER · crypto ${p.kind} order ${order.status} before filling — no position change (decision #${p.decisionId})`,
+            reason: `${label} · crypto ${p.kind} order ${status} before filling — no position change (decision #${p.decisionId})`,
           },
           p.decisionId,
         );
@@ -712,10 +803,13 @@ export function startPolyCryptTrader(
     trigger: string,
     currentPrice: number,
   ): Promise<void> {
-    if (!alpaca) return;
     const pos = state.crypto[pair];
     if (!pos) return;
+    // Pending-exit guard: one exit order per pair, ever.
     if (state.pendingCrypto.some((p) => p.pair === pair && p.kind === "exit")) return;
+    const venue = pos.venue ?? (cryptoLive ? "coinbase" : "alpaca");
+    if (venue === "coinbase" ? !coinbase : !alpaca) return;
+    const label = venue === "coinbase" ? "LIVE (Coinbase)" : "PAPER";
     const decisionId = emit({
       type: "signal",
       symbol: pair,
@@ -723,17 +817,30 @@ export function startPolyCryptTrader(
       qty: pos.qty,
       price: round2(currentPrice),
       pnl: null,
-      reason: `PAPER · CRYPTO EXIT — ${trigger} · Risk Gate: APPROVED (exit) · ${paramsSnapshot()}`,
+      reason: `${label} · CRYPTO EXIT — ${trigger} · Risk Gate: APPROVED (exit, tracked qty ${pos.qty} only) · ${paramsSnapshot()}`,
     });
-    const order = await alpaca.createOrder({
-      symbol: pair,
-      qty: pos.qty,
-      side: "sell",
-      type: "market",
-      timeInForce: "gtc",
-    });
+    // Quantity-sized exit: the tracked quantity, never the full
+    // account balance (the account may hold the User's own crypto).
+    const orderId =
+      venue === "coinbase"
+        ? (
+            await coinbase!.marketSellQty(
+              coinbaseProductId(pair),
+              pos.qty,
+              `${decisionId}-exit`,
+            )
+          ).id
+        : (
+            await alpaca!.createOrder({
+              symbol: pair,
+              qty: pos.qty,
+              side: "sell",
+              type: "market",
+              timeInForce: "gtc",
+            })
+          ).id;
     state.pendingCrypto.push({
-      orderId: order.id,
+      orderId,
       pair,
       kind: "exit",
       qty: pos.qty,
@@ -741,17 +848,26 @@ export function startPolyCryptTrader(
       entryAtr: pos.entryAtr,
       trigger,
       entryPrice: pos.entryPrice,
+      venue,
+      entryKind: pos.entryKind,
     });
     save();
   }
 
-  /** Trailing-stop checks on every tick (crypto never sleeps). */
+  /**
+   * Per-tick exit checks (crypto never sleeps): breakout positions
+   * ride the ATR trailing stop; mean-reversion positions check
+   * stop / take-profit / max-hold-hours against the live price
+   * (the mean-overshoot leg reads completed hourly bars in
+   * evaluateCrypto). Exits are never blocked by caps or halts
+   * beyond the kill switch itself.
+   */
   async function manageCrypto(): Promise<void> {
-    if (!alpaca) return;
+    if (!cryptoVenueAvailable()) return;
     for (const [pair, pos] of Object.entries(state.crypto)) {
       let price: number;
       try {
-        price = await alpaca.getCryptoLatestPrice(pair);
+        price = await cryptoLatestPrice(pair);
       } catch {
         continue;
       }
@@ -759,6 +875,21 @@ export function startPolyCryptTrader(
       if (price > pos.peak) {
         pos.peak = price;
         save();
+      }
+      if (pos.entryKind === "mean-reversion") {
+        const trigger = evaluateCryptoMeanReversionExit(
+          {
+            entryPrice: pos.entryPrice,
+            entryTimeMs: Date.parse(pos.entryTime ?? pos.entryDate),
+            entryBelowMean: pos.entryBelowMean ?? false,
+            price,
+            bars: [],
+            nowMs: now().getTime(),
+          },
+          mrParams,
+        );
+        if (trigger) await submitCryptoExit(pair, trigger, price);
+        continue;
       }
       const stop = pos.peak - params.trailAtrMultiple * pos.entryAtr;
       if (price <= stop) {
@@ -771,16 +902,21 @@ export function startPolyCryptTrader(
     }
   }
 
-  /** Hourly Donchian evaluation for the crypto sleeve. */
+  /**
+   * Hourly crypto evaluation (fast hourly timeframe, 24/7):
+   * mean-reversion entries/exits by default, Donchian breakout when
+   * the panel toggle is off. One position per pair; duplicate-entry
+   * and pending-order guards refuse re-entry while held/pending.
+   */
   async function evaluateCrypto(): Promise<void> {
-    if (!alpaca) return;
+    if (!cryptoVenueAvailable()) return;
     const startISO = new Date(
       now().getTime() - CRYPTO_BARS_LOOKBACK_DAYS * 86_400_000,
     ).toISOString();
     for (const pair of CRYPTO_PAIRS) {
       let bars: TimedBar[];
       try {
-        bars = completedHourlyBars(await alpaca.getCryptoBars(pair, startISO));
+        bars = completedHourlyBars(await cryptoHourlyBars(pair, startISO));
       } catch (err) {
         emit({
           type: "signal",
@@ -789,42 +925,80 @@ export function startPolyCryptTrader(
           qty: null,
           price: null,
           pnl: null,
-          reason: `PAPER · CRYPTO — NO TRADE — hourly bars fetch failed for ${pair}: ${err instanceof Error ? err.message : String(err)} · ${paramsSnapshot()}`,
+          reason: `${cryptoLabel} · CRYPTO — NO TRADE — hourly bars fetch failed for ${pair}: ${err instanceof Error ? err.message : String(err)} · ${paramsSnapshot()}`,
         });
         continue;
       }
-      if (bars.length < params.donchianPeriod + ATR_PERIOD + 2) continue;
-      if (state.crypto[pair] || state.pendingCrypto.some((p) => p.pair === pair)) {
+      const held = state.crypto[pair];
+      // Mean-overshoot exit leg for held mean-reversion positions
+      // (reads completed hourly bars; other legs run per-tick).
+      if (held?.entryKind === "mean-reversion") {
+        const lastClose = bars[bars.length - 1]?.close ?? held.entryPrice;
+        const trigger = evaluateCryptoMeanReversionExit(
+          {
+            entryPrice: held.entryPrice,
+            entryTimeMs: Date.parse(held.entryTime ?? held.entryDate),
+            entryBelowMean: held.entryBelowMean ?? false,
+            price: lastClose,
+            bars,
+            nowMs: now().getTime(),
+          },
+          mrParams,
+        );
+        if (trigger) await submitCryptoExit(pair, trigger, lastClose);
+        continue;
+      }
+      if (held || state.pendingCrypto.some((p) => p.pair === pair)) {
         continue; // one position per pair, long or flat
       }
-      const last = bars[bars.length - 1]!;
-      const level = priorHighTimed(bars, params.donchianPeriod);
-      if (level === null || last.close <= level) continue;
-      const atrNow = atrTimed(bars, ATR_PERIOD);
-      const atrPrev = atrTimed(bars.slice(0, -1), ATR_PERIOD);
-      if (atrNow === null || atrPrev === null) continue;
-      const priorVolumes = bars
-        .slice(-(params.donchianPeriod + 1), -1)
-        .map((b) => b.volume ?? 0);
-      const avgVolume =
-        priorVolumes.reduce((s, v) => s + v, 0) / Math.max(1, priorVolumes.length);
-      const volumeOk = (last.volume ?? 0) > avgVolume && avgVolume > 0;
-      const atrOk = atrNow > atrPrev;
-      const signalText =
-        `Donchian(${params.donchianPeriod}) breakout: last completed hour closed ${money(last.close)}, above the prior ${params.donchianPeriod}-hour high ${money(level)}; ` +
-        `volume ${Math.round(last.volume ?? 0)} vs ${params.donchianPeriod}-bar avg ${Math.round(avgVolume)} (${volumeOk ? "confirmed" : "NOT confirmed"}); ` +
-        `ATR(${ATR_PERIOD}) ${atrNow.toFixed(2)} vs prior ${atrPrev.toFixed(2)} (${atrOk ? "expanding" : "NOT expanding"})`;
-      if (!volumeOk || !atrOk) {
-        emit({
-          type: "signal",
-          symbol: pair,
-          side: "buy",
-          qty: null,
-          price: round2(last.close),
-          pnl: null,
-          reason: `PAPER · CRYPTO signal — ${signalText} · NO TRADE — her rules require BOTH volume and ATR-expansion confirmation · ${paramsSnapshot()}`,
-        });
-        continue;
+
+      let signalText: string;
+      let entryKind: "breakout" | "mean-reversion";
+      let entryBelowMean = false;
+      let entryAtr = 0;
+      let lastClose: number;
+      if (params.cryptoMeanReversionEnabled) {
+        const signal = evaluateCryptoMeanReversionEntry(bars, mrParams);
+        if (!signal) continue;
+        signalText = `Snapback-style hourly mean reversion (${signal.trigger}): ${signal.detail}`;
+        entryKind = "mean-reversion";
+        entryBelowMean = signal.belowMean;
+        lastClose = signal.price;
+        entryAtr = atrTimed(bars, ATR_PERIOD) ?? 0;
+      } else {
+        if (bars.length < params.donchianPeriod + ATR_PERIOD + 2) continue;
+        const last = bars[bars.length - 1]!;
+        const level = priorHighTimed(bars, params.donchianPeriod);
+        if (level === null || last.close <= level) continue;
+        const atrNow = atrTimed(bars, ATR_PERIOD);
+        const atrPrev = atrTimed(bars.slice(0, -1), ATR_PERIOD);
+        if (atrNow === null || atrPrev === null) continue;
+        const priorVolumes = bars
+          .slice(-(params.donchianPeriod + 1), -1)
+          .map((b) => b.volume ?? 0);
+        const avgVolume =
+          priorVolumes.reduce((s, v) => s + v, 0) / Math.max(1, priorVolumes.length);
+        const volumeOk = (last.volume ?? 0) > avgVolume && avgVolume > 0;
+        const atrOk = atrNow > atrPrev;
+        signalText =
+          `Donchian(${params.donchianPeriod}) breakout: last completed hour closed ${money(last.close)}, above the prior ${params.donchianPeriod}-hour high ${money(level)}; ` +
+          `volume ${Math.round(last.volume ?? 0)} vs ${params.donchianPeriod}-bar avg ${Math.round(avgVolume)} (${volumeOk ? "confirmed" : "NOT confirmed"}); ` +
+          `ATR(${ATR_PERIOD}) ${atrNow.toFixed(2)} vs prior ${atrPrev.toFixed(2)} (${atrOk ? "expanding" : "NOT expanding"})`;
+        if (!volumeOk || !atrOk) {
+          emit({
+            type: "signal",
+            symbol: pair,
+            side: "buy",
+            qty: null,
+            price: round2(last.close),
+            pnl: null,
+            reason: `${cryptoLabel} · CRYPTO signal — ${signalText} · NO TRADE — her rules require BOTH volume and ATR-expansion confirmation · ${paramsSnapshot()}`,
+          });
+          continue;
+        }
+        entryKind = "breakout";
+        entryAtr = atrNow;
+        lastClose = last.close;
       }
 
       // ---- Risk Gate -------------------------------------------------
@@ -837,18 +1011,30 @@ export function startPolyCryptTrader(
       } else if (openCount >= params.cryptoMaxPositions) {
         verdict = `max crypto positions reached (${openCount}/${params.cryptoMaxPositions})`;
       }
-      const target = Math.min(
+      let target = Math.min(
         (params.cryptoMaxPositionPct / 100) * sizingEquity(),
         sizingSleeveEquity("crypto"),
       );
-      const qty = roundQty(target / last.close);
-      if (verdict === null && qty <= 0) {
-        verdict = `position sizing rounds to zero at ${money(last.close)}`;
+      // Minimum purchase: size up to the floor when the caps allow.
+      if (target < params.cryptoMinNotional) target = params.cryptoMinNotional;
+      if (cryptoLive && coinbase) {
+        // Live sizing also respects actual USD available at Coinbase.
+        try {
+          const balances = await coinbase.getBalances();
+          const usd = balances.find((b) => b.currency === "USD")?.available ?? 0;
+          if (usd < target) target = usd;
+        } catch (err) {
+          verdict ??= `Coinbase balance read failed (${err instanceof Error ? err.message : String(err)}) — no live entry without a verified balance`;
+        }
+      }
+      const qty = roundQty(target / lastClose);
+      if (verdict === null && (qty <= 0 || target < params.cryptoMinNotional)) {
+        verdict = `position sizing ${money(target)} is below the ${money(params.cryptoMinNotional)} minimum purchase at ${money(lastClose)}`;
       }
       if (verdict === null) {
         verdict = allocationCeilingVerdict(
           deployedCapital(),
-          qty * last.close,
+          target,
           explicitAllocation,
           money,
         );
@@ -859,9 +1045,9 @@ export function startPolyCryptTrader(
           symbol: pair,
           side: "buy",
           qty: null,
-          price: round2(last.close),
+          price: round2(lastClose),
           pnl: null,
-          reason: `PAPER · CRYPTO signal — ${signalText} · Risk Gate: REJECTED — ${verdict} · ${paramsSnapshot()}`,
+          reason: `${cryptoLabel} · CRYPTO signal — ${signalText} · Risk Gate: REJECTED — ${verdict} · ${paramsSnapshot()}`,
         });
         continue;
       }
@@ -870,33 +1056,47 @@ export function startPolyCryptTrader(
         symbol: pair,
         side: "buy",
         qty,
-        price: round2(last.close),
+        price: round2(lastClose),
         pnl: null,
         reason:
-          `PAPER · CRYPTO signal — ${signalText} · Risk Gate: APPROVED — ${params.cryptoMaxPositionPct}% of the ${money(sizingEquity())} book capped by the crypto sleeve (${money(sizingSleeveEquity("crypto"))}) → ${qty} × ${pair} ≈ ${money(qty * last.close)}; ` +
-          `positions ${openCount}/${params.cryptoMaxPositions} · ${paramsSnapshot()} · order: market buy (gtc, crypto)`,
+          `${cryptoLabel} · CRYPTO signal — ${signalText} · Risk Gate: APPROVED — ${params.cryptoMaxPositionPct}% of the ${money(sizingEquity())} book capped by the crypto sleeve (${money(sizingSleeveEquity("crypto"))}) and the allocation ceiling → ${money(target)} of ${pair} (≈${qty} units); ` +
+          `positions ${openCount}/${params.cryptoMaxPositions} · ${paramsSnapshot()} · order: ${cryptoLive ? "Coinbase market buy by USD amount (quote_size, IOC)" : "market buy (gtc, crypto)"}`,
       });
-      const order = await alpaca.createOrder({
-        symbol: pair,
-        qty,
-        side: "buy",
-        type: "market",
-        timeInForce: "gtc",
-      });
+      const orderId = cryptoLive
+        ? (
+            await coinbase!.marketBuyUsd(
+              coinbaseProductId(pair),
+              round2(target),
+              `${decisionId}-entry`,
+            )
+          ).id
+        : (
+            await alpaca!.createOrder({
+              symbol: pair,
+              qty,
+              side: "buy",
+              type: "market",
+              timeInForce: "gtc",
+            })
+          ).id;
       state.pendingCrypto.push({
-        orderId: order.id,
+        orderId,
         pair,
         kind: "entry",
         qty,
         decisionId,
-        entryAtr: atrNow,
+        entryAtr,
         trigger: null,
         entryPrice: null,
+        venue: cryptoLive ? "coinbase" : "alpaca",
+        entryKind,
+        entryBelowMean,
+        usdAmount: cryptoLive ? round2(target) : undefined,
       });
       save();
     }
     console.log(
-      `[polycrypt] ${bot.name}: hourly crypto evaluation complete (PAPER) — positions ${Object.keys(state.crypto).length}/${params.cryptoMaxPositions}; crypto sleeve ${money(sleeveEquity("crypto"))}, book ${money(bookEquity())}`,
+      `[polycrypt] ${bot.name}: hourly crypto evaluation complete (${cryptoLabel}) — positions ${Object.keys(state.crypto).length}/${params.cryptoMaxPositions}; crypto sleeve ${money(sleeveEquity("crypto"))}, book ${money(bookEquity())}`,
     );
   }
 
@@ -1364,10 +1564,18 @@ export function startPolyCryptTrader(
     if (alpaca) {
       const open = await alpaca.getOpenOrders().catch(() => [] as AlpacaOrder[]);
       for (const p of [...state.pendingCrypto]) {
+        if ((p.venue ?? "alpaca") !== "alpaca") continue;
         if (open.some((o) => o.id === p.orderId)) {
           await alpaca.cancelOrder(p.orderId).catch(() => undefined);
           console.log(`[polycrypt] ${bot.name}: cancelled open crypto order ${p.orderId} (${p.pair})`);
         }
+      }
+    }
+    if (coinbase) {
+      for (const p of [...state.pendingCrypto]) {
+        if (p.venue !== "coinbase") continue;
+        await coinbase.cancelOrder(p.orderId).catch(() => undefined);
+        console.log(`[polycrypt] ${bot.name}: cancelled open Coinbase order ${p.orderId} (${p.pair})`);
       }
     }
     state.pendingCrypto = [];
@@ -1394,30 +1602,35 @@ export function startPolyCryptTrader(
       try {
         await cancelOpenOrders();
         for (const [pair, pos] of Object.entries(state.crypto)) {
-          if (!alpaca) {
+          const venue = pos.venue ?? (cryptoLive ? "coinbase" : "alpaca");
+          if (venue === "coinbase" ? !coinbase : !alpaca) {
             failed.push({
               codename: bot.codename,
               symbol: pair,
-              reason: "Alpaca client unavailable — position left open and reported, never dropped",
+              reason: `${venue === "coinbase" ? "Coinbase" : "Alpaca"} client unavailable — position left open and reported, never dropped`,
             });
             continue;
           }
           try {
             let price = pos.entryPrice;
             try {
-              price = await alpaca.getCryptoLatestPrice(pair);
+              price = await cryptoLatestPrice(pair);
             } catch {
               /* report at entry */
             }
-            const order = await alpaca.createOrder({
-              symbol: pair,
-              qty: pos.qty,
-              side: "sell",
-              type: "market",
-              timeInForce: "gtc",
-            });
+            // Tracked quantity only — never the full account balance.
+            const orderId =
+              venue === "coinbase"
+                ? (await coinbase!.marketSellQty(coinbaseProductId(pair), pos.qty, `${pos.decisionId}-liquidate`)).id
+                : (await alpaca!.createOrder({
+                    symbol: pair,
+                    qty: pos.qty,
+                    side: "sell",
+                    type: "market",
+                    timeInForce: "gtc",
+                  })).id;
             state.pendingCrypto.push({
-              orderId: order.id,
+              orderId,
               pair,
               kind: "exit",
               qty: pos.qty,
@@ -1425,6 +1638,8 @@ export function startPolyCryptTrader(
               entryAtr: pos.entryAtr,
               trigger: "KILL + LIQUIDATE",
               entryPrice: pos.entryPrice,
+              venue,
+              entryKind: pos.entryKind,
             });
             closed.push({
               codename: bot.codename,
@@ -1518,6 +1733,30 @@ export function startPolyCryptTrader(
 
   /** Boot reconcile — STATE-ONLY for the crypto sleeve (the Phase 4 rule). */
   async function reconcile(): Promise<void> {
+    if (coinbase) {
+      // Shared-account safety: balances include crypto the User
+      // holds personally. Foreign holdings are logged, never
+      // adopted; tracked positions are never dropped on a balance
+      // read (the balance cannot prove which units are the bot's).
+      const balances = await coinbase.getBalances().catch(() => []);
+      for (const pair of CRYPTO_PAIRS) {
+        const currency = pair.split("/")[0]!;
+        const bal = balances.find((b) => b.currency === currency);
+        const held = (bal?.available ?? 0) + (bal?.hold ?? 0);
+        const tracked = state.crypto[pair];
+        if (held > 0 && !tracked) {
+          console.log(
+            `[polycrypt] ${bot.name}: foreign Coinbase balance ignored at boot — ${held} × ${currency} is held on the shared account but is not in PolyCrypt9000's state (state-only reconcile; never adopted, never sold)`,
+          );
+        } else if (tracked && held < tracked.qty) {
+          console.warn(
+            `[polycrypt] ${bot.name}: tracked ${pair} qty ${tracked.qty} exceeds Coinbase balance ${held} — keeping the tracked position and reporting, never silently dropping`,
+          );
+        }
+      }
+      save();
+      return;
+    }
     if (!alpaca) return;
     const positions = await alpaca.getPositions();
     for (const pos of positions) {
@@ -1629,7 +1868,7 @@ export function startPolyCryptTrader(
   }
 
   console.log(
-    `[polycrypt] ${bot.name}: Phase 12 live-paper runner started — crypto sleeve ${alpaca ? "Alpaca paper" : "UNAVAILABLE (no Alpaca keys)"}, ` +
+    `[polycrypt] ${bot.name}: runner started — crypto sleeve ${coinbase ? "Coinbase LIVE spot (Snapback-style hourly mean reversion)" : alpaca ? "Alpaca paper" : "UNAVAILABLE (no Alpaca keys)"}, ` +
       `prediction sleeve ${kalshi ? "Kalshi demo" : "UNAVAILABLE (no Kalshi demo keys)"}, Polymarket sleeve SHADOW; ` +
       `book ${money(bookEquity())} (crypto ${money(sleeveEquity("crypto"))} / prediction ${money(sleeveEquity("kalshi"))})`,
   );

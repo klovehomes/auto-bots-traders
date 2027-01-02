@@ -104,3 +104,59 @@ export function resolveBotVenue(
 
   return { venue: "schwab", ok: true, reason: null };
 }
+
+export interface CoinbaseLiveResolution {
+  ok: boolean;
+  reason: string | null;
+}
+
+/**
+ * Coinbase live gate (v54 fleet / PM16). Coinbase is a LIVE venue
+ * for PolyCrypt9000's crypto sleeve only. Every layer must agree
+ * before a Coinbase client may be constructed:
+ *   1. the bot is PolyCrypt9000 (no other bot trades crypto here);
+ *   2. effective mode is CONNECTED — the bot's own mode connected
+ *      AND the fleet MODE ceiling at connected (the per-bot
+ *      go-live call, made in the bot file, never the params panel);
+ *   3. the explicit env opt-in COINBASE_LIVE_ENABLED=true;
+ *   4. API credentials present in the environment.
+ * Any miss leaves paper/sim behavior exactly as before.
+ */
+export function resolveCoinbaseLive(
+  bot: BotConfig,
+  fleetMode: FleetMode,
+  env: NodeJS.ProcessEnv = process.env,
+  keysConfigured: boolean,
+): CoinbaseLiveResolution {
+  if (bot.codename.trim().toLowerCase() !== "polycrypt9000") {
+    return { ok: false, reason: "Coinbase live is PolyCrypt9000's crypto venue only." };
+  }
+  const effective = effectiveMode(bot.mode, fleetMode);
+  if (effective !== "connected") {
+    return {
+      ok: false,
+      reason:
+        "Coinbase is a LIVE venue — it requires PolyCrypt9000 in CONNECTED mode " +
+        "with the fleet MODE at CONNECTED (the fleet MODE is the ceiling), " +
+        `but the bot's mode is "${bot.mode}" (effective mode "${effective}") ` +
+        `and the fleet MODE is "${fleetMode}".`,
+    };
+  }
+  if ((env.COINBASE_LIVE_ENABLED ?? "").trim().toLowerCase() !== "true") {
+    return {
+      ok: false,
+      reason:
+        "Coinbase live is not enabled — set COINBASE_LIVE_ENABLED=true in the " +
+        "engine environment as the explicit opt-in before live crypto can run.",
+    };
+  }
+  if (!keysConfigured) {
+    return {
+      ok: false,
+      reason:
+        "Coinbase API credentials are not configured — set COINBASE_API_KEY_NAME " +
+        "and COINBASE_API_PRIVATE_KEY in the engine environment (trade permission only).",
+    };
+  }
+  return { ok: true, reason: null };
+}
