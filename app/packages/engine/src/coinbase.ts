@@ -53,6 +53,16 @@ export interface CoinbaseClientLike {
   getLatestPrice(productId: string): Promise<number>;
   /** Hourly candles from startISO, ascending. */
   getHourlyCandles(productId: string, startISO: string): Promise<TimedBar[]>;
+  /**
+   * Candles at a timeframe granularity (v55/PM17), ascending.
+   * Optional so older mocks keep working — the runner falls back
+   * to hourly candles + local aggregation when absent.
+   */
+  getCandles?(
+    productId: string,
+    startISO: string,
+    granularity: CoinbaseGranularity,
+  ): Promise<TimedBar[]>;
   /** Market buy sized by USD amount (quote_size). */
   marketBuyUsd(productId: string, usdAmount: number, clientOrderId: string): Promise<CoinbaseOrder>;
   /** Market sell sized by tracked base quantity (base_size). */
@@ -60,6 +70,14 @@ export interface CoinbaseClientLike {
   getOrder(orderId: string): Promise<CoinbaseOrder>;
   cancelOrder(orderId: string): Promise<void>;
 }
+
+export type CoinbaseGranularity = "ONE_HOUR" | "FOUR_HOUR" | "ONE_DAY";
+
+const GRANULARITY_SECONDS: Record<CoinbaseGranularity, number> = {
+  ONE_HOUR: 3600,
+  FOUR_HOUR: 4 * 3600,
+  ONE_DAY: 24 * 3600,
+};
 
 /** "BTC/USD" -> "BTC-USD" (Coinbase product id). */
 export function coinbaseProductId(pair: string): string {
@@ -252,6 +270,53 @@ export function createCoinbaseClient(
     return parseCoinbaseOrder(data.order);
   }
 
+  async function getCandles(
+    productId: string,
+    startISO: string,
+    granularity: CoinbaseGranularity,
+  ): Promise<TimedBar[]> {
+    // The candles endpoint caps one response at 350 candles, so
+    // long lookbacks (200 daily bars for the trend filter, 45+
+    // days hourly) are fetched in 300-candle chunks.
+    const stepSeconds = GRANULARITY_SECONDS[granularity];
+    const chunkSeconds = 300 * stepSeconds;
+    const end = Math.floor(Date.now() / 1000);
+    let cursor = Math.floor(Date.parse(startISO) / 1000);
+    const byStart = new Map<number, TimedBar>();
+    for (let chunk = 0; chunk < 40 && cursor < end; chunk++) {
+      const chunkEnd = Math.min(end, cursor + chunkSeconds);
+      const path =
+        `/api/v3/brokerage/products/${encodeURIComponent(productId)}/candles` +
+        `?start=${cursor}&end=${chunkEnd}&granularity=${granularity}`;
+      const data = await request<{
+        candles?: {
+          start?: string;
+          open?: string;
+          high?: string;
+          low?: string;
+          close?: string;
+          volume?: string;
+        }[];
+      }>("GET", path);
+      for (const c of data.candles ?? []) {
+        const startSec = Number(c.start ?? 0);
+        const bar: TimedBar = {
+          timestamp: new Date(startSec * 1000).toISOString(),
+          open: Number(c.open ?? 0),
+          high: Number(c.high ?? 0),
+          low: Number(c.low ?? 0),
+          close: Number(c.close ?? 0),
+          volume: Number(c.volume ?? 0),
+        };
+        if (bar.close > 0) byStart.set(startSec, bar);
+      }
+      cursor = chunkEnd;
+    }
+    return [...byStart.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, bar]) => bar);
+  }
+
   return {
     async getBalances(): Promise<CoinbaseBalance[]> {
       const data = await request<{
@@ -276,33 +341,9 @@ export function createCoinbaseClient(
       if (!(price > 0)) throw new Error(`Coinbase product ${productId}: no price`);
       return price;
     },
+    getCandles,
     async getHourlyCandles(productId: string, startISO: string): Promise<TimedBar[]> {
-      const start = Math.floor(Date.parse(startISO) / 1000);
-      const end = Math.floor(Date.now() / 1000);
-      const path =
-        `/api/v3/brokerage/products/${encodeURIComponent(productId)}/candles` +
-        `?start=${start}&end=${end}&granularity=ONE_HOUR`;
-      const data = await request<{
-        candles?: {
-          start?: string;
-          open?: string;
-          high?: string;
-          low?: string;
-          close?: string;
-          volume?: string;
-        }[];
-      }>("GET", path);
-      return (data.candles ?? [])
-        .map((c) => ({
-          timestamp: new Date(Number(c.start ?? 0) * 1000).toISOString(),
-          open: Number(c.open ?? 0),
-          high: Number(c.high ?? 0),
-          low: Number(c.low ?? 0),
-          close: Number(c.close ?? 0),
-          volume: Number(c.volume ?? 0),
-        }))
-        .filter((b) => b.close > 0)
-        .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+      return getCandles(productId, startISO, "ONE_HOUR");
     },
     marketBuyUsd(productId, usdAmount, clientOrderId) {
       return placeOrder(

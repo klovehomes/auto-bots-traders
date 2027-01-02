@@ -117,7 +117,12 @@ export interface AlpacaClientLike {
    * not serve crypto pairs. Bars carry volume (the breakout rule
    * confirms on it). Symbol form: "BTC/USD".
    */
-  getCryptoBars(symbol: string, startISO: string): Promise<TimedBar[]>;
+  getCryptoBars(
+    symbol: string,
+    startISO: string,
+    /** Alpaca timeframe ("1Hour" default, "4Hour", "1Day") — v55/PM17. */
+    timeframe?: string,
+  ): Promise<TimedBar[]>;
   /** Latest crypto trade price for a pair like "BTC/USD" (Phase 12). */
   getCryptoLatestPrice(symbol: string): Promise<number>;
 }
@@ -451,7 +456,7 @@ export function createAlpacaClient(): AlpacaClientLike | null {
       return out;
     },
 
-    async getCryptoBars(symbol: string, startISO: string) {
+    async getCryptoBars(symbol: string, startISO: string, timeframe = "1Hour") {
       const bars: TimedBar[] = [];
       let pageToken: string | null = null;
       // ~45 days of hourly bars ≈ 1,100 rows; the endpoint pages at
@@ -459,7 +464,7 @@ export function createAlpacaClient(): AlpacaClientLike | null {
       for (let page = 0; page < 5; page++) {
         const url = new URL("https://data.alpaca.markets/v1beta3/crypto/us/bars");
         url.searchParams.set("symbols", symbol);
-        url.searchParams.set("timeframe", "1Hour");
+        url.searchParams.set("timeframe", timeframe);
         url.searchParams.set("start", startISO);
         url.searchParams.set("limit", "10000");
         url.searchParams.set("sort", "asc");

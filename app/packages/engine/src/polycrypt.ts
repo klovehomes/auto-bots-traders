@@ -16,10 +16,16 @@ import type { AlpacaClientLike, AlpacaOrder } from "./alpaca.js";
 import {
   coinbaseProductId,
   type CoinbaseClientLike,
+  type CoinbaseGranularity,
 } from "./coinbase.js";
 import {
+  aggregateBars,
+  CRYPTO_TIMEFRAME_MS,
+  cryptoBarKey,
   evaluateCryptoMeanReversionEntry,
   evaluateCryptoMeanReversionExit,
+  parseCryptoEntryMode,
+  parseCryptoTimeframe,
   type CryptoMeanReversionParams,
 } from "./crypto-mean-reversion.js";
 import type { KalshiClientLike, KalshiMarket } from "./kalshi.js";
@@ -37,7 +43,7 @@ import {
  * $10,000 book 50/50 under ONE combined risk cap (2.5% daily loss):
  *
  * - CRYPTO SLEEVE (Alpaca PAPER): BTC/USD, ETH/USD, SOL/USD, XRP/USD. 20-period
- *   Donchian breakout on hourly bars, confirmed by volume and ATR
+ *   Donchian breakout on timeframe bars, confirmed by volume and ATR
  *   expansion; 2× ATR trailing stop; long or flat, never short. Real
  *   paper orders through the Risk Gate, state-only reconcile like the
  *   other runners (broker reports crypto as BTCUSD — both spellings
@@ -125,7 +131,9 @@ const CARRY_MIN_VOLUME = 100;
 const KELLY_FRACTION = 0.25; // quarter-Kelly…
 const KELLY_CALIBRATION_HAIRCUT = 0.5; // …halved until calibration is proven
 const COMBINED_DAILY_LOSS_PCT = 2.5;
-const CRYPTO_BARS_LOOKBACK_DAYS = 45;
+// Bars of history the crypto evaluation wants: enough for the
+// trend average (200 bars at preset) plus buffer, whatever the
+// timeframe — computed in evaluateCrypto from the params.
 
 export interface PolyCryptDeps {
   now?: () => Date;
@@ -158,9 +166,9 @@ interface CryptoPosition {
   venue?: "alpaca" | "coinbase";
   /** Strategy that opened it; absent in older state = breakout. */
   entryKind?: "breakout" | "mean-reversion";
-  /** ISO entry fill time (max-hold-hours clock). */
+  /** ISO entry fill time (max-hold-bars clock). */
   entryTime?: string;
-  /** Entered below the hourly mean (mean-exit guard). */
+  /** Entered below the mean (mean-exit guard). */
   entryBelowMean?: boolean;
 }
 
@@ -239,10 +247,6 @@ function etDate(d: Date): string {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: "America/New_York",
   }).format(d);
-}
-
-function hourKey(d: Date): string {
-  return d.toISOString().slice(0, 13);
 }
 
 /** 30-minute bucket key (her Polymarket scan cadence, applied to Kalshi). */
@@ -470,6 +474,8 @@ export function startPolyCryptTrader(
     cryptoMinNotional: Number(p.crypto_min_notional),
   };
   const mrParams: CryptoMeanReversionParams = {
+    timeframe: parseCryptoTimeframe(p.crypto_timeframe),
+    entryMode: parseCryptoEntryMode(p.crypto_entry_mode),
     zEntry: Number(p.crypto_z_entry),
     rsiPeriod: Number(p.crypto_rsi_period),
     rsiEntry: Number(p.crypto_rsi_entry),
@@ -477,7 +483,7 @@ export function startPolyCryptTrader(
     meanExitZ: Number(p.crypto_mean_exit_z),
     takeProfitPct: Number(p.crypto_take_profit_pct),
     stopLossPct: Number(p.crypto_stop_loss_pct),
-    maxHoldHours: Number(p.crypto_max_hold_hours),
+    maxHoldBars: Number(p.crypto_max_hold_hours),
     trendFilterEnabled: p.crypto_trend_filter_enabled === true,
     trendPeriod: Number(p.crypto_trend_period),
     homingPigeonEnabled: p.crypto_homing_pigeon_enabled === true,
@@ -650,10 +656,10 @@ export function startPolyCryptTrader(
   const paramsSnapshot = (): string =>
     `params snapshot: allocation ${money(params.allocationUsd)}, 50/50 sleeves under one cap — crypto (${cryptoLive ? "Coinbase LIVE spot" : "Alpaca paper"}): ` +
     (params.cryptoMeanReversionEnabled
-      ? `Snapback-style mean reversion on hourly bars — entry z < ${mrParams.zEntry} on the ${mrParams.meanPeriod}-hour mean or RSI(${mrParams.rsiPeriod}) < ${mrParams.rsiEntry}` +
-        `${mrParams.homingPigeonEnabled ? " or confirmed homing pigeon" : ""}${mrParams.trendFilterEnabled ? `, only above the ${mrParams.trendPeriod}-hour average` : ""}; ` +
-        `exits: mean overshoot z ≥ ${mrParams.meanExitZ}, take profit ${mrParams.takeProfitPct}%, stop ${mrParams.stopLossPct}%, max hold ${mrParams.maxHoldHours}h; `
-      : `Donchian(${params.donchianPeriod}) hourly breakout + volume/ATR confirmation, ${params.trailAtrMultiple}× ATR(${ATR_PERIOD}) trailing stop; `) +
+      ? `Snapback-style mean reversion on ${mrParams.timeframe} bars, entry mode ${mrParams.entryMode} — z < ${mrParams.zEntry} on the ${mrParams.meanPeriod}-bar mean, RSI(${mrParams.rsiPeriod}) < ${mrParams.rsiEntry}` +
+        `${mrParams.homingPigeonEnabled ? ", homing pigeon on" : ""}${mrParams.trendFilterEnabled ? `, only above the ${mrParams.trendPeriod}-bar average` : ""}; ` +
+        `exits: mean overshoot z ≥ ${mrParams.meanExitZ}, take profit ${mrParams.takeProfitPct}%, stop ${mrParams.stopLossPct}%, max hold ${mrParams.maxHoldBars} bars; `
+      : `Donchian(${params.donchianPeriod}) ${mrParams.timeframe} breakout + volume/ATR confirmation, ${params.trailAtrMultiple}× ATR(${ATR_PERIOD}) trailing stop; `) +
     `max ${params.cryptoMaxPositionPct}% per position, max ${params.cryptoMaxPositions} positions, min purchase ${money(params.cryptoMinNotional)}; ` +
     `prediction (Kalshi demo): edge ≥ ${params.edgeMinPoints}pts vs last-traded anchor, Kelly ${params.kellyFraction}×${params.kellyHaircut}, max ${params.predictionMaxPositionPct}% per position / ` +
     `${params.exposureCapPct}% per market, max ${params.predictionMaxPositions} positions, skip <24h to close; ` +
@@ -666,9 +672,10 @@ export function startPolyCryptTrader(
   let lastResetId: string | null = null;
   let tickBusy = false;
 
-  function completedHourlyBars(bars: TimedBar[]): TimedBar[] {
+  function completedBars(bars: TimedBar[]): TimedBar[] {
     const t = now().getTime();
-    return bars.filter((b) => new Date(b.timestamp).getTime() + 3_600_000 <= t);
+    const barMs = CRYPTO_TIMEFRAME_MS[mrParams.timeframe];
+    return bars.filter((b) => new Date(b.timestamp).getTime() + barMs <= t);
   }
 
   // ---------------------------------------------------------------- crypto
@@ -684,9 +691,28 @@ export function startPolyCryptTrader(
     return alpaca!.getCryptoLatestPrice(pair);
   }
 
-  async function cryptoHourlyBars(pair: string, startISO: string): Promise<TimedBar[]> {
-    if (coinbase) return coinbase.getHourlyCandles(coinbaseProductId(pair), startISO);
-    return alpaca!.getCryptoBars(pair, startISO);
+  /**
+   * Timeframe bars for a pair (v55/PM17): native granularity at
+   * the venue where available (Coinbase ONE_HOUR/FOUR_HOUR/
+   * ONE_DAY, Alpaca 1Hour/4Hour/1Day); a Coinbase client without
+   * getCandles (older mocks) falls back to hourly + UTC-aligned
+   * local aggregation.
+   */
+  async function cryptoBars(pair: string, startISO: string): Promise<TimedBar[]> {
+    const tf = mrParams.timeframe;
+    if (coinbase) {
+      const granularity: CoinbaseGranularity =
+        tf === "1d" ? "ONE_DAY" : tf === "4h" ? "FOUR_HOUR" : "ONE_HOUR";
+      if (coinbase.getCandles) {
+        return coinbase.getCandles(coinbaseProductId(pair), startISO, granularity);
+      }
+      return aggregateBars(
+        await coinbase.getHourlyCandles(coinbaseProductId(pair), startISO),
+        tf,
+      );
+    }
+    const alpacaTf = tf === "1d" ? "1Day" : tf === "4h" ? "4Hour" : "1Hour";
+    return alpaca!.getCryptoBars(pair, startISO, alpacaTf);
   }
 
   async function pollCryptoPending(): Promise<void> {
@@ -749,7 +775,7 @@ export function startPolyCryptTrader(
                   ? `on the Coinbase live account`
                   : `on the Alpaca paper account`) +
                 (p.entryKind === "mean-reversion"
-                  ? `; mean-reversion exits armed (mean overshoot z ≥ ${mrParams.meanExitZ}, take profit ${mrParams.takeProfitPct}%, stop ${mrParams.stopLossPct}%, max hold ${mrParams.maxHoldHours}h)`
+                  ? `; mean-reversion exits armed (mean overshoot z ≥ ${mrParams.meanExitZ}, take profit ${mrParams.takeProfitPct}%, stop ${mrParams.stopLossPct}%, max hold ${mrParams.maxHoldBars} ${mrParams.timeframe} bars)`
                   : `; trailing stop armed at peak − ${params.trailAtrMultiple}× ATR ${money(p.entryAtr)}`),
             },
             p.decisionId,
@@ -857,8 +883,8 @@ export function startPolyCryptTrader(
   /**
    * Per-tick exit checks (crypto never sleeps): breakout positions
    * ride the ATR trailing stop; mean-reversion positions check
-   * stop / take-profit / max-hold-hours against the live price
-   * (the mean-overshoot leg reads completed hourly bars in
+   * stop / take-profit / max-hold-bars against the live price
+   * (the mean-overshoot leg reads completed timeframe bars in
    * evaluateCrypto). Exits are never blocked by caps or halts
    * beyond the kill switch itself.
    */
@@ -903,20 +929,27 @@ export function startPolyCryptTrader(
   }
 
   /**
-   * Hourly crypto evaluation (fast hourly timeframe, 24/7):
-   * mean-reversion entries/exits by default, Donchian breakout when
-   * the panel toggle is off. One position per pair; duplicate-entry
-   * and pending-order guards refuse re-entry while held/pending.
+   * Crypto evaluation once per completed timeframe bar (1h/4h/1d,
+   * 24/7; paper preset daily): mean-reversion entries/exits by
+   * default, Donchian breakout when the panel toggle is off. One
+   * position per pair; duplicate-entry and pending-order guards
+   * refuse re-entry while held/pending.
    */
   async function evaluateCrypto(): Promise<void> {
     if (!cryptoVenueAvailable()) return;
+    // Enough bars for the trend average + mean + breakout/ATR
+    // windows, plus buffer for venue gaps.
+    const barsWanted =
+      Math.max(mrParams.trendPeriod, mrParams.meanPeriod, params.donchianPeriod) +
+      ATR_PERIOD +
+      30;
     const startISO = new Date(
-      now().getTime() - CRYPTO_BARS_LOOKBACK_DAYS * 86_400_000,
+      now().getTime() - barsWanted * CRYPTO_TIMEFRAME_MS[mrParams.timeframe],
     ).toISOString();
     for (const pair of CRYPTO_PAIRS) {
       let bars: TimedBar[];
       try {
-        bars = completedHourlyBars(await cryptoHourlyBars(pair, startISO));
+        bars = completedBars(await cryptoBars(pair, startISO));
       } catch (err) {
         emit({
           type: "signal",
@@ -925,13 +958,13 @@ export function startPolyCryptTrader(
           qty: null,
           price: null,
           pnl: null,
-          reason: `${cryptoLabel} · CRYPTO — NO TRADE — hourly bars fetch failed for ${pair}: ${err instanceof Error ? err.message : String(err)} · ${paramsSnapshot()}`,
+          reason: `${cryptoLabel} · CRYPTO — NO TRADE — ${mrParams.timeframe} bars fetch failed for ${pair}: ${err instanceof Error ? err.message : String(err)} · ${paramsSnapshot()}`,
         });
         continue;
       }
       const held = state.crypto[pair];
       // Mean-overshoot exit leg for held mean-reversion positions
-      // (reads completed hourly bars; other legs run per-tick).
+      // (reads completed timeframe bars; other legs run per-tick).
       if (held?.entryKind === "mean-reversion") {
         const lastClose = bars[bars.length - 1]?.close ?? held.entryPrice;
         const trigger = evaluateCryptoMeanReversionExit(
@@ -960,7 +993,7 @@ export function startPolyCryptTrader(
       if (params.cryptoMeanReversionEnabled) {
         const signal = evaluateCryptoMeanReversionEntry(bars, mrParams);
         if (!signal) continue;
-        signalText = `Snapback-style hourly mean reversion (${signal.trigger}): ${signal.detail}`;
+        signalText = `Snapback-style ${mrParams.timeframe} mean reversion (${signal.trigger}): ${signal.detail}`;
         entryKind = "mean-reversion";
         entryBelowMean = signal.belowMean;
         lastClose = signal.price;
@@ -981,7 +1014,7 @@ export function startPolyCryptTrader(
         const volumeOk = (last.volume ?? 0) > avgVolume && avgVolume > 0;
         const atrOk = atrNow > atrPrev;
         signalText =
-          `Donchian(${params.donchianPeriod}) breakout: last completed hour closed ${money(last.close)}, above the prior ${params.donchianPeriod}-hour high ${money(level)}; ` +
+          `Donchian(${params.donchianPeriod}) breakout: last completed ${mrParams.timeframe} bar closed ${money(last.close)}, above the prior ${params.donchianPeriod}-bar high ${money(level)}; ` +
           `volume ${Math.round(last.volume ?? 0)} vs ${params.donchianPeriod}-bar avg ${Math.round(avgVolume)} (${volumeOk ? "confirmed" : "NOT confirmed"}); ` +
           `ATR(${ATR_PERIOD}) ${atrNow.toFixed(2)} vs prior ${atrPrev.toFixed(2)} (${atrOk ? "expanding" : "NOT expanding"})`;
         if (!volumeOk || !atrOk) {
@@ -1096,7 +1129,7 @@ export function startPolyCryptTrader(
       save();
     }
     console.log(
-      `[polycrypt] ${bot.name}: hourly crypto evaluation complete (${cryptoLabel}) — positions ${Object.keys(state.crypto).length}/${params.cryptoMaxPositions}; crypto sleeve ${money(sleeveEquity("crypto"))}, book ${money(bookEquity())}`,
+      `[polycrypt] ${bot.name}: ${mrParams.timeframe} crypto evaluation complete (${cryptoLabel}) — positions ${Object.keys(state.crypto).length}/${params.cryptoMaxPositions}; crypto sleeve ${money(sleeveEquity("crypto"))}, book ${money(bookEquity())}`,
     );
   }
 
@@ -1838,13 +1871,14 @@ export function startPolyCryptTrader(
       await manageCrypto();
       await manageKalshi();
 
-      // Crypto evaluates hourly, 24/7 (her markets never sleep).
+      // Crypto evaluates once per completed timeframe bar, 24/7
+      // (her markets never sleep; paper preset daily).
       // v50 stamp-then-run latches (see guard.ts): a throw mid-pass
       // must not re-fire the pass and its orders next tick. No
       // market-hours or same-day duplicate guard here — crypto and
       // Kalshi trade 24/7 and entries are already refused while a
       // position or pending order in the symbol exists.
-      const hk = hourKey(now());
+      const hk = cryptoBarKey(now().getTime(), mrParams.timeframe);
       if (state.lastCryptoHour !== hk) {
         state.lastCryptoHour = hk;
         save();
@@ -1868,7 +1902,7 @@ export function startPolyCryptTrader(
   }
 
   console.log(
-    `[polycrypt] ${bot.name}: runner started — crypto sleeve ${coinbase ? "Coinbase LIVE spot (Snapback-style hourly mean reversion)" : alpaca ? "Alpaca paper" : "UNAVAILABLE (no Alpaca keys)"}, ` +
+    `[polycrypt] ${bot.name}: runner started — crypto sleeve ${coinbase ? `Coinbase LIVE spot (Snapback-style ${mrParams.timeframe} mean reversion, ${mrParams.entryMode})` : alpaca ? "Alpaca paper" : "UNAVAILABLE (no Alpaca keys)"}, ` +
       `prediction sleeve ${kalshi ? "Kalshi demo" : "UNAVAILABLE (no Kalshi demo keys)"}, Polymarket sleeve SHADOW; ` +
       `book ${money(bookEquity())} (crypto ${money(sleeveEquity("crypto"))} / prediction ${money(sleeveEquity("kalshi"))})`,
   );

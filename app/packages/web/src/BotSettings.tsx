@@ -26,7 +26,7 @@ interface ParamsResponse {
   name: string;
   schema: BotParamSpec[];
   values: ParamValues;
-  changes?: { key: string; label: string; old: number | boolean; new: number | boolean }[];
+  changes?: { key: string; label: string; old: number | boolean | string; new: number | boolean | string }[];
   restartNeeded?: boolean;
   note?: string;
   error?: string;
@@ -49,7 +49,7 @@ export function BotSettings({ bot, apiBase, onClose, onSaved }: BotSettingsProps
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmRisk, setConfirmRisk] = useState<
-    { spec: BotParamSpec; old: number | boolean; next: number | boolean }[] | null
+    { spec: BotParamSpec; old: number | boolean | string; next: number | boolean | string }[] | null
   >(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [savedNote, setSavedNote] = useState<string | null>(null);
@@ -98,6 +98,8 @@ export function BotSettings({ bot, apiBase, onClose, onSaved }: BotSettingsProps
     for (const spec of schema) {
       if (spec.type === "boolean") {
         values[spec.key] = bools[spec.key] ?? false;
+      } else if (spec.type === "enum") {
+        values[spec.key] = draft[spec.key] ?? String(spec.default);
       } else {
         const n = Number(draft[spec.key]);
         if (draft[spec.key]?.trim() === "" || !Number.isFinite(n)) {
@@ -234,7 +236,22 @@ export function BotSettings({ bot, apiBase, onClose, onSaved }: BotSettingsProps
                       <span>{spec.label}</span>
                       <span className="settings-help">{spec.help}</span>
                     </div>
-                    {spec.type === "boolean" ? (
+                    {spec.type === "enum" ? (
+                      <select
+                        className="settings-input"
+                        value={draft[spec.key] ?? String(spec.default)}
+                        onChange={(e) =>
+                          setDraft((d) => ({ ...d, [spec.key]: e.target.value }))
+                        }
+                        aria-label={spec.label}
+                      >
+                        {(spec.options ?? []).map((o) => (
+                          <option key={o.value} value={o.value}>
+                            {o.label}
+                          </option>
+                        ))}
+                      </select>
+                    ) : spec.type === "boolean" ? (
                       <button
                         type="button"
                         className={`tab small${bools[spec.key] ? " active" : ""}`}
