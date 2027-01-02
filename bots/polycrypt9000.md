@@ -5,14 +5,14 @@ enabled: true
 mode: paper + shadow
 market: polymarket + crypto
 broker: polymarket (shadow first) + alpaca (crypto paper) + coinbase (crypto live, gated)
-strategy: prediction_mispricing + crypto_mean_reversion_hourly
+strategy: prediction_mispricing + crypto_mean_reversion
 universe: [Polymarket — liquid binary markets, resolving 24h+ out, clear resolution rules, Crypto — BTC/USD, ETH/USD, SOL/USD, XRP/USD]
-timeframe: 1Hour
-schedule: 24/7 — Polymarket sleeve scans every 30 minutes, crypto sleeve evaluates hourly on completed hourly candles
+timeframe: crypto panel timeframe (preset 1Day, z-only paper)
+schedule: 24/7 — Polymarket sleeve scans every 30 minutes, crypto sleeve evaluates once per completed bar of its panel timeframe (preset daily)
 rules:
   capital_split: 50% Polymarket sleeve / 50% crypto sleeve, rebalanced monthly; each sleeve keeps its own sub-ledger
   polymarket_sleeve: trade only when the market price differs from the model probability by 3+ points; quarter-Kelly sizing, halved until calibration is proven; skip markets resolving within 24h or with ambiguous rules; carry trigger (on the Kalshi demo venue) — buy YES or NO at 75–90¢ when the book spread is ≤ 10 points, volume is 100+ contracts and the market closes 6h–14d out, sized at the flat 3% per-position cap, held to settlement; the scan reads the non-multivariate (non-combo) market universe, cursor-paginated; spread/volume gates are demo-calibrated and must be re-tightened for any production path
-  crypto_sleeve: Snapback-style mean reversion on a fast hourly timeframe — evaluates once per completed hourly candle, 24/7; buys hourly dips (z-score stretch, RSI dip, or confirmed homing pigeon) only in an intact uptrend, sells the snap back (mean overshoot, take profit, stop, or max hold in hours); long or flat, never short; Donchian breakout remains available via the panel toggle
+  crypto_sleeve: Snapback-style mean reversion on a panel-chosen timeframe (1h/4h/1d bars; paper preset daily, z-score-only entry — hourly/4h modeled net-negative after Coinbase fees) — evaluates once per completed bar, 24/7; buys dips only in an intact uptrend, sells the snap back (mean overshoot, take profit, stop, or max hold in bars); long or flat, never short; Donchian breakout remains available via the panel toggle
   edge_min_points: 3
   kelly_fraction: 0.25
   kelly_haircut: 0.5
@@ -24,6 +24,8 @@ rules:
   donchian_period: 20
   trail_atr_multiple: 2
   crypto_mean_reversion_enabled: true
+  crypto_timeframe: 1d
+  crypto_entry_mode: z_only
   crypto_z_entry: -2.0
   crypto_rsi_period: 2
   crypto_rsi_entry: 10
@@ -69,27 +71,41 @@ or NO at 75–90¢ on markets closing 6 hours to 14 days out (spread
 non-combo market universe, sized flat at the per-position cap and
 held to settlement.
 
-The crypto sleeve trades Snapback-style mean reversion on a fast
-hourly timeframe. It evaluates once per completed hourly candle,
-24/7 — BTC, ETH, SOL, and XRP never sleep, so neither does it —
-which makes it swing logic compressed to an hourly pace, not day
-trading and not intraday flipping: one decision per hour, long or
-flat, never short. It only fishes in rising rivers: a dip is an
-invitation only while price sits above its 200-hour average, the
-uptrend intact. Entry fires when an hourly close stretches two
-standard deviations below its 20-hour mean (z-score below −2.0),
-when RSI(2) on hourly closes drops below 10, or on a confirmed
-homing-pigeon pattern on hourly candles — fear overcorrecting, the
-same rubber band Snapback trades on daily bars, read hourly. It
-gets out on the snap back: when price overshoots the 20-hour mean
-by half a standard deviation (mean exit z 0.5, letting winners run
-past the mean), at an 8.1% take profit, at a 5% stop, or after 20
-hours held, whichever comes first. Every one of those numbers is a
-panel-modifiable parameter, preset to Snapback's values, so the
-User can retune the hourly stretch without touching code. Turning
-the mean-reversion toggle off in the panel restores the older
-Donchian breakout mode — 20-hour channel break confirmed by volume
-and ATR expansion, riding a 2× ATR trailing stop.
+The crypto sleeve trades Snapback-style mean reversion on a
+panel-chosen timeframe — 1-hour, 4-hour, or daily bars, one
+decision per completed bar, 24/7, long or flat, never short. The
+fast hourly setting from the first build is still there, but the
+paper preset is daily bars with z-score-only entry, and the reason
+is arithmetic: modeling a year of hourly trading showed the
+typical trade making about +0.18% before fees against roughly
+1.8% round-trip taker fees at Coinbase's entry tier — the hourly
+and 4-hour variants were net-negative after fees in every
+configuration tested, while daily z-only was the only variant
+positive at entry taker fees over two years (and even it lost in
+the most recent year, so it runs in paper to collect its own
+record before any live talk). The entry-mode parameter chooses
+how the dip signals combine — z-score or RSI, z-score only, RSI
+only, or both required — because the RSI leg, Snapback's
+oversold trigger, modeled as buying falling knives on daily
+crypto bars. Homing pigeon stays its own toggle.
+
+At the preset it only fishes in rising rivers: a dip is an
+invitation only while price sits above its 200-day average, the
+uptrend intact. Entry fires when a daily close stretches two
+standard deviations below its 20-day mean (z-score below −2.0) —
+fear overcorrecting, the same rubber band Snapback trades — or
+on a confirmed homing-pigeon pattern. It gets out on the snap
+back: when price overshoots the 20-day mean by half a standard
+deviation (mean exit z 0.5, letting winners run past the mean),
+at an 8.1% take profit, at a 5% stop, or after 20 bars held,
+whichever comes first. Periods count bars of the chosen
+timeframe, and every number is a panel-modifiable parameter
+preset to Snapback's values, so the User can retune the stretch —
+or dial the timeframe back to the fast hourly pace — without
+touching code. Turning the mean-reversion toggle off in the
+panel restores the older Donchian breakout mode on the same
+timeframe bars — channel break confirmed by volume and ATR
+expansion, riding a 2× ATR trailing stop.
 
 On paper the crypto sleeve trades the Alpaca paper account. Live,
 it trades spot on Coinbase through the Advanced Trade API — and
@@ -108,4 +124,4 @@ from the settings panel.
 Two markets that never sleep, watched by a unit that never sleeps
 either. The sleeves keep separate books and separate logic; the
 Risk Gate sees one bot with one daily loss limit. Probability on
-the left, the hourly stretch on the right, arithmetic above both.
+the left, the stretch on the right, arithmetic above both.

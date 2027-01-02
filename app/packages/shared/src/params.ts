@@ -21,7 +21,9 @@
 
 export type ParamGroup = "Money rules" | "Strategy";
 export type ParamSection = "risk" | "rules";
-export type ParamType = "number" | "boolean";
+export type ParamType = "number" | "boolean" | "enum";
+/** One selectable value of an enum param (v55/PM17). */
+export interface ParamOption { value: string; label: string; }
 /** Which direction of change increases risk ("none" = no confirm). */
 export type RiskDirection = "higher" | "lower" | "none";
 
@@ -33,7 +35,9 @@ export interface BotParamSpec {
   label: string;
   group: ParamGroup;
   type: ParamType;
-  default: number | boolean;
+  default: number | boolean | string;
+  /** Selectable values when type is "enum". */
+  options?: ParamOption[];
   min?: number;
   max?: number;
   step?: number;
@@ -42,7 +46,7 @@ export interface BotParamSpec {
   riskIncreasing: RiskDirection;
 }
 
-export type ParamValues = Record<string, number | boolean>;
+export type ParamValues = Record<string, number | boolean | string>;
 
 /** Cross-field rules: the first key must stay below the second. */
 export const PARAM_CROSS_CHECKS: Record<string, [string, string][]> = {
@@ -110,6 +114,25 @@ const stratRisk = (
   help: string,
   opts: NumOpts = {},
 ): BotParamSpec => num("risk", "Strategy", key, label, def, help, opts);
+
+/** Enum (select) strategy param (v55/PM17: crypto timeframe / entry mode). */
+const stratEnum = (
+  key: string,
+  label: string,
+  def: string,
+  options: ParamOption[],
+  help: string,
+): BotParamSpec => ({
+  key,
+  section: "rules",
+  label,
+  group: "Strategy",
+  type: "enum",
+  default: def,
+  options,
+  help,
+  riskIncreasing: "none",
+});
 
 const pct = (def: number, extra: NumOpts = {}): NumOpts => ({
   min: 0.1,
@@ -359,15 +382,20 @@ export const BOT_PARAM_SCHEMAS: Record<string, BotParamSpec[]> = {
       "Carry markets need at least this many contracts traded. Demo-calibrated — re-tighten for production.",
       { min: 0, max: 10000000, step: 1, unit: "contracts", riskIncreasing: "lower" }),
     strat("donchian_period", "Crypto breakout window", 20,
-      "Hourly Donchian channel length for the crypto breakout.",
-      { min: 2, max: 250, step: 1, unit: "hours" }),
+      "Donchian channel length (bars of the crypto timeframe) for the crypto breakout.",
+      { min: 2, max: 250, step: 1, unit: "bars" }),
     strat("trail_atr_multiple", "Crypto trailing stop", 2,
       "Trailing stop distance as a multiple of ATR at entry.",
       { min: 0.1, max: 10, step: 0.1, unit: "× ATR", riskIncreasing: "higher" }),
-    // v54 / PM16: Snapback-style crypto mean reversion on hourly
-    // bars. Defaults mirror Snapback's schema defaults; the bot
-    // file presets mean_exit_z 0.5 / take profit 8.1 (Snapback's
-    // panel values), exactly as Snapback's own file does.
+    // v54 / PM16: Snapback-style crypto mean reversion; v55 / PM17
+    // adds timeframe + entry-mode params. Schema defaults stay
+    // backward-compatible (1h, z-or-RSI — the v54 behavior); the
+    // bot file presets daily z-only (fee model Jan 1, 2027:
+    // hourly/4h net-negative after Coinbase fees; daily z-only was
+    // the only variant positive at entry taker over 2 years).
+    // Periods count BARS of the chosen timeframe; param keys are
+    // unchanged from v54 (crypto_max_hold_hours now counts bars —
+    // the key name is legacy, the label/help say bars).
     {
       key: "crypto_mean_reversion_enabled",
       section: "rules",
@@ -375,23 +403,38 @@ export const BOT_PARAM_SCHEMAS: Record<string, BotParamSpec[]> = {
       group: "Strategy",
       type: "boolean",
       default: true,
-      help: "On: crypto buys hourly dips Snapback-style (z-score / RSI / homing pigeon). Off: the Donchian breakout strategy above.",
+      help: "On: crypto buys dips Snapback-style (z-score / RSI / homing pigeon) on the timeframe below. Off: the Donchian breakout strategy above.",
       riskIncreasing: "none",
     },
+    stratEnum("crypto_timeframe", "Crypto timeframe", "1h",
+      [
+        { value: "1h", label: "1 hour (fast)" },
+        { value: "4h", label: "4 hours" },
+        { value: "1d", label: "1 day" },
+      ],
+      "Bar size the crypto sleeve evaluates on — one decision per completed bar. Periods below count bars of this timeframe. Preset is 1 day: hourly trading modeled net-negative after Coinbase fees."),
+    stratEnum("crypto_entry_mode", "Crypto entry mode", "z_or_rsi",
+      [
+        { value: "z_or_rsi", label: "Z-score or RSI (either)" },
+        { value: "z_only", label: "Z-score only" },
+        { value: "rsi_only", label: "RSI only" },
+        { value: "z_and_rsi", label: "Z-score and RSI (both)" },
+      ],
+      "Which dip signal(s) can open a crypto position. Preset is z-score only: the RSI entry modeled as buying falling knives on daily bars. Homing pigeon stays a separate toggle."),
     strat("crypto_z_entry", "Crypto z-score entry", -2.0,
-      "Buy when price is this many standard deviations below its hourly mean (more negative = deeper dip required).",
+      "Buy when price is this many standard deviations below its mean (more negative = deeper dip required).",
       { min: -5, max: -0.5, step: 0.1, riskIncreasing: "higher" }),
     strat("crypto_rsi_period", "Crypto RSI period", 2,
-      "Lookback (hourly bars) for the short RSI dip reading.",
-      { min: 2, max: 50, step: 1, unit: "hours" }),
+      "Lookback (bars) for the short RSI dip reading.",
+      { min: 2, max: 50, step: 1, unit: "bars" }),
     strat("crypto_rsi_entry", "Crypto RSI entry", 10,
-      "Buy when hourly RSI falls below this (oversold).",
+      "Buy when RSI falls below this (oversold) — only in entry modes that use RSI.",
       { min: 1, max: 99, step: 1, riskIncreasing: "higher" }),
     strat("crypto_mean_period", "Crypto mean period", 20,
-      "Hours in the average price the sleeve expects a snap back to.",
-      { min: 2, max: 250, step: 1, unit: "hours" }),
+      "Bars in the average price the sleeve expects a snap back to (20 daily bars at the preset).",
+      { min: 2, max: 250, step: 1, unit: "bars" }),
     strat("crypto_mean_exit_z", "Crypto mean exit z", 0,
-      "Sell when price rises this many standard deviations above its hourly mean (0 = sell at the mean; higher lets winners run further).",
+      "Sell when price rises this many standard deviations above its mean (0 = sell at the mean; higher lets winners run further).",
       { min: -1, max: 3, step: 0.1, riskIncreasing: "higher" }),
     strat("crypto_take_profit_pct", "Crypto take profit", 12,
       "Sell when a crypto position is up this much from entry.",
@@ -399,8 +442,8 @@ export const BOT_PARAM_SCHEMAS: Record<string, BotParamSpec[]> = {
     stratRisk("crypto_stop_loss_pct", "Crypto stop loss", 5,
       "Sell when a crypto position is down this much from entry.", pct(5)),
     strat("crypto_max_hold_hours", "Crypto max hold", 20,
-      "Sell after this many hours, win or lose (hourly timeframe — Snapback's 20, in hours).",
-      { min: 1, max: 720, step: 1, unit: "hours", riskIncreasing: "higher" }),
+      "Sell after this many bars, win or lose (20 daily bars at the preset; 20 hours on the 1h timeframe).",
+      { min: 1, max: 720, step: 1, unit: "bars", riskIncreasing: "higher" }),
     {
       key: "crypto_trend_filter_enabled",
       section: "rules",
@@ -408,12 +451,12 @@ export const BOT_PARAM_SCHEMAS: Record<string, BotParamSpec[]> = {
       group: "Strategy",
       type: "boolean",
       default: true,
-      help: "Only buy crypto dips while price is above its long hourly average (uptrend intact).",
+      help: "Only buy crypto dips while price is above its long average (uptrend intact).",
       riskIncreasing: "none",
     },
     strat("crypto_trend_period", "Crypto trend average", 200,
-      "Hours in the long average the trend filter reads.",
-      { min: 10, max: 1000, step: 1, unit: "hours" }),
+      "Bars in the long average the trend filter reads (200 daily bars at the preset).",
+      { min: 10, max: 1000, step: 1, unit: "bars" }),
     {
       key: "crypto_homing_pigeon_enabled",
       section: "rules",
@@ -421,7 +464,7 @@ export const BOT_PARAM_SCHEMAS: Record<string, BotParamSpec[]> = {
       group: "Strategy",
       type: "boolean",
       default: true,
-      help: "Also buy on a confirmed homing-pigeon pattern on hourly candles.",
+      help: "Also buy on a confirmed homing-pigeon pattern on timeframe candles.",
       riskIncreasing: "none",
     },
     money("crypto_min_notional", "Minimum purchase (crypto)", 95,
@@ -443,7 +486,12 @@ export function botParamSchema(codename: string): BotParamSpec[] | null {
 export function parseParamValue(
   spec: BotParamSpec,
   raw: unknown,
-): number | boolean | null {
+): number | boolean | string | null {
+  if (spec.type === "enum") {
+    if (typeof raw !== "string") return null;
+    const value = raw.trim().split(/\s+/)[0] ?? "";
+    return spec.options?.some((o) => o.value === value) ? value : null;
+  }
   if (spec.type === "boolean") {
     if (typeof raw === "boolean") return raw;
     if (raw === "true") return true;
@@ -543,6 +591,19 @@ export function validateParamValues(
       merged[key] = raw;
       continue;
     }
+    if (spec.type === "enum") {
+      if (
+        typeof raw !== "string" ||
+        !spec.options?.some((o) => o.value === raw)
+      ) {
+        errors.push(
+          `${spec.label} must be one of: ${(spec.options ?? []).map((o) => o.value).join(", ")}`,
+        );
+        continue;
+      }
+      merged[key] = raw;
+      continue;
+    }
     if (typeof raw !== "number" || !Number.isFinite(raw)) {
       errors.push(`${spec.label} must be a number`);
       continue;
@@ -581,8 +642,8 @@ export function validateParamValues(
 /** True when moving old → new increases risk per the schema direction. */
 export function isRiskIncreasing(
   spec: BotParamSpec,
-  oldValue: number | boolean,
-  newValue: number | boolean,
+  oldValue: number | boolean | string,
+  newValue: number | boolean | string,
 ): boolean {
   if (typeof oldValue !== "number" || typeof newValue !== "number") {
     return false;

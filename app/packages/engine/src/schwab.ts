@@ -475,8 +475,8 @@ export function createSchwabExecutionClient(deps: {
       return requireData().getOptionSnapshots(symbols);
     },
 
-    async getCryptoBars(symbol: string, startISO: string) {
-      return requireData().getCryptoBars(symbol, startISO);
+    async getCryptoBars(symbol: string, startISO: string, timeframe?: string) {
+      return requireData().getCryptoBars(symbol, startISO, timeframe);
     },
 
     async getCryptoLatestPrice(symbol: string) {

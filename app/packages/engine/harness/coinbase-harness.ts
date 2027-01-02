@@ -1,6 +1,8 @@
 /**
- * v54 / PM16 harness — Coinbase live adapter + Snapback-style hourly
- * crypto mean reversion, all with mocks (no network, no real keys):
+ * v54 / PM16 + v55 / PM17 harness — Coinbase live adapter +
+ * Snapback-style crypto mean reversion (timeframe + entry-mode
+ * params, daily z-only paper preset), mocks only (no network,
+ * no real keys):
  *
  *   1. ES256 JWT: header kid/nonce, claims sub/iss/uri, signature
  *      verifies against a generated EC keypair; query strings are
@@ -10,13 +12,15 @@
  *   3. adapter over mock fetch: balances, price, candles, buy/sell/
  *      get/cancel hit the right paths with Bearer auth; a rejected
  *      order throws with the venue message
- *   4. mean-reversion strategy: z-entry, RSI entry, trend filter
- *      veto, homing pigeon, exits (stop/take-profit/max-hold-hours/
- *      mean overshoot + below-mean guard)
+ *   4. mean-reversion strategy: z-entry, RSI entry, entry modes
+ *      (z_only ignores RSI, rsi_only, z_and_rsi), timeframe
+ *      aggregation + bar latch, trend filter veto, homing pigeon,
+ *      exits (stop/take-profit/max-hold-bars/mean overshoot +
+ *      below-mean guard)
  *   5. live gate: every layer required (bot, CONNECTED ceiling,
  *      env opt-in, keys); paper defaults refuse
- *   6. params: new crypto params in schema, bot-file presets read
- *      back (mean_exit_z 0.5, take profit 8.1, max hold 20h),
+ *   6. params: crypto params in schema, daily z-only presets read
+ *      back, schema defaults stay 1h/z-or-RSI, enum validation,
  *      unknown/kill/mode keys rejected by validation
  *
  * Run: npx tsx harness/coinbase-harness.ts (from packages/engine)
@@ -32,9 +36,11 @@ import {
   decimalString,
 } from "../src/coinbase.js";
 import {
+  aggregateBars,
+  barZScore,
+  cryptoBarKey,
   evaluateCryptoMeanReversionEntry,
   evaluateCryptoMeanReversionExit,
-  hourlyZScore,
   type CryptoMeanReversionParams,
 } from "../src/crypto-mean-reversion.js";
 import type { TimedBar } from "../src/indicators.js";
@@ -118,6 +124,10 @@ check("bearer auth sent", calls.every((c) => c.auth.startsWith("Bearer eyJ")));
 check("price parsed", (await client.getLatestPrice("BTC-USD")) === 100250.5);
 const candles = await client.getHourlyCandles("BTC-USD", new Date(1_700_000_000_000).toISOString());
 check("candles ascending + ONE_HOUR", candles.length === 2 && candles[0]!.close === 100.5 && calls.some((c) => c.url.includes("granularity=ONE_HOUR")));
+const dailyCandles = await client.getCandles!("BTC-USD", new Date(1_700_000_000_000).toISOString(), "ONE_DAY");
+check("daily candles ONE_DAY granularity", dailyCandles.length === 2 && calls.some((c) => c.url.includes("granularity=ONE_DAY")));
+const fourHourCandles = await client.getCandles!("BTC-USD", new Date(1_700_000_000_000).toISOString(), "FOUR_HOUR");
+check("4h candles FOUR_HOUR granularity", fourHourCandles.length === 2 && calls.some((c) => c.url.includes("granularity=FOUR_HOUR")));
 const filled = await client.marketBuyUsd("BTC-USD", 1500, "buy-1");
 check("buy reconciles via historical read", filled.status === "FILLED" && filled.filledQty === 0.015 && filled.filledAvgPrice === 100000);
 check("buy request quote_size", calls.some((c) => c.body.includes('"quote_size":"1500"')));
@@ -135,8 +145,9 @@ check("client null without keys", createCoinbaseClient({ keyName: "", privateKey
 
 // 4. Strategy
 const mr: CryptoMeanReversionParams = {
+  timeframe: "1h", entryMode: "z_or_rsi",
   zEntry: -2, rsiPeriod: 2, rsiEntry: 10, meanPeriod: 20, meanExitZ: 0.5,
-  takeProfitPct: 8.1, stopLossPct: 5, maxHoldHours: 20,
+  takeProfitPct: 8.1, stopLossPct: 5, maxHoldBars: 20,
   trendFilterEnabled: true, trendPeriod: 200, homingPigeonEnabled: true,
 };
 function hourlyBars(closes: number[]): TimedBar[] {
@@ -159,14 +170,50 @@ check("trend filter off allows it",
   evaluateCryptoMeanReversionEntry(hourlyBars(downDip), { ...mr, trendFilterEnabled: false }) !== null);
 // Calm tape: no signal.
 check("calm tape no entry", evaluateCryptoMeanReversionEntry(hourlyBars(uptrend), mr) === null);
-const z = hourlyZScore(dip, 20);
+const z = barZScore(dip, 20);
 check("z-score negative on dip", z !== null && z.z < -2, String(z?.z));
+// Entry modes (v55/PM17): small two-step dip — RSI(2) oversold
+// but z above -2, so z_only must ignore it and rsi_only fire.
+const rsiDip = [...uptrend.slice(0, -2), uptrend[uptrend.length - 2]! - 0.5, uptrend[uptrend.length - 1]! - 1.0];
+const rsiZ = barZScore(rsiDip, 20);
+check("rsi-dip fixture: z above entry", rsiZ !== null && rsiZ.z > -2, String(rsiZ?.z));
+check("z_only ignores RSI dip",
+  evaluateCryptoMeanReversionEntry(hourlyBars(rsiDip), { ...mr, entryMode: "z_only", homingPigeonEnabled: false }) === null);
+check("rsi_only fires on RSI dip",
+  evaluateCryptoMeanReversionEntry(hourlyBars(rsiDip), { ...mr, entryMode: "rsi_only", homingPigeonEnabled: false })?.trigger === "rsi");
+check("z_and_rsi requires both (rsi-only dip refused)",
+  evaluateCryptoMeanReversionEntry(hourlyBars(rsiDip), { ...mr, entryMode: "z_and_rsi", homingPigeonEnabled: false }) === null);
+check("z_and_rsi fires when both hit",
+  evaluateCryptoMeanReversionEntry(hourlyBars(dip), { ...mr, entryMode: "z_and_rsi" })?.trigger === "z-score+rsi");
+check("z_only fires on z dip (daily preset shape)",
+  evaluateCryptoMeanReversionEntry(hourlyBars(dip), { ...mr, timeframe: "1d", entryMode: "z_only" })?.trigger === "z-score");
+// Timeframe aggregation: 48 hourly bars from UTC midnight -> 2 daily, 12 4h.
+const aggBase = Date.UTC(2027, 0, 1);
+const aggHourly: TimedBar[] = Array.from({ length: 48 }, (_, i) => ({
+  timestamp: new Date(aggBase + i * 3_600_000).toISOString(),
+  open: 100 + i, high: 101 + i, low: 99 + i, close: 100.5 + i, volume: 10,
+}));
+const aggDaily = aggregateBars(aggHourly, "1d");
+check("aggregate 1d buckets", aggDaily.length === 2 && aggDaily[0]!.open === 100
+  && aggDaily[0]!.close === 123.5 && aggDaily[0]!.high === 124 && aggDaily[0]!.volume === 240
+  && aggDaily[1]!.timestamp === new Date(aggBase + 86_400_000).toISOString());
+check("aggregate 4h buckets", aggregateBars(aggHourly, "4h").length === 12);
+check("aggregate 1h passthrough", aggregateBars(aggHourly, "1h") === aggHourly);
+// Bar latch: same key all day on 1d, rolls at UTC midnight; hourly rolls hourly.
+check("bar latch daily stable + rolls",
+  cryptoBarKey(aggBase + 3_600_000, "1d") === cryptoBarKey(aggBase + 23 * 3_600_000, "1d")
+  && cryptoBarKey(aggBase + 25 * 3_600_000, "1d") !== cryptoBarKey(aggBase + 3_600_000, "1d"));
+check("bar latch hourly rolls",
+  cryptoBarKey(aggBase + 3_600_000, "1h") !== cryptoBarKey(aggBase + 2 * 3_600_000, "1h"));
 // Exits
 const t0 = 1_700_000_000_000;
 const exitBase = { entryPrice: 100, entryTimeMs: t0, entryBelowMean: true, bars: [] as TimedBar[], nowMs: t0 + 3_600_000 };
 check("stop exit", evaluateCryptoMeanReversionExit({ ...exitBase, price: 94 }, mr)?.includes("stop") === true);
 check("take profit exit", evaluateCryptoMeanReversionExit({ ...exitBase, price: 109 }, mr)?.includes("take profit") === true);
-check("max hold hours exit", evaluateCryptoMeanReversionExit({ ...exitBase, price: 101, nowMs: t0 + 21 * 3_600_000 }, mr)?.includes("max hold") === true);
+check("max hold bars exit (1h)", evaluateCryptoMeanReversionExit({ ...exitBase, price: 101, nowMs: t0 + 21 * 3_600_000 }, mr)?.includes("max hold") === true);
+check("max hold bars exit (1d: 20 bars = 20 days, not 20h)",
+  evaluateCryptoMeanReversionExit({ ...exitBase, price: 101, nowMs: t0 + 21 * 3_600_000 }, { ...mr, timeframe: "1d" }) === null
+  && evaluateCryptoMeanReversionExit({ ...exitBase, price: 101, nowMs: t0 + 21 * 86_400_000 }, { ...mr, timeframe: "1d" })?.includes("20 bars") === true);
 check("no exit mid-range", evaluateCryptoMeanReversionExit({ ...exitBase, price: 101 }, mr) === null);
 // Mean overshoot: bars recovering above mean + 0.5 SD.
 const recover = [...Array.from({ length: 19 }, () => 100), 103];
@@ -192,15 +239,27 @@ check("gate refuses other bots", !resolveCoinbaseLive(bot("connected", "snapback
 // 6. Params
 const presetBot = bot("paper + shadow");
 presetBot.rules = {
-  crypto_mean_reversion_enabled: true, crypto_z_entry: -2.0, crypto_rsi_entry: 10,
+  crypto_mean_reversion_enabled: true, crypto_timeframe: "1d", crypto_entry_mode: "z_only",
+  crypto_z_entry: -2.0, crypto_rsi_period: 2, crypto_rsi_entry: 10,
   crypto_mean_period: 20, crypto_mean_exit_z: 0.5, crypto_take_profit_pct: 8.1,
   crypto_max_hold_hours: 20, crypto_trend_filter_enabled: true,
   crypto_trend_period: 200, crypto_homing_pigeon_enabled: true,
 };
 presetBot.risk = { crypto_stop_loss_pct: 5, crypto_min_notional: 95, crypto_max_position_pct: 15, crypto_max_positions: 3, allocation_usd: 1000 };
 const values = readBotParams(presetBot);
-check("presets read back", values.crypto_mean_exit_z === 0.5 && values.crypto_take_profit_pct === 8.1
+check("presets read back (daily z-only)", values.crypto_timeframe === "1d" && values.crypto_entry_mode === "z_only"
+  && values.crypto_mean_exit_z === 0.5 && values.crypto_take_profit_pct === 8.1
   && values.crypto_max_hold_hours === 20 && values.crypto_z_entry === -2 && values.allocation_usd === 1000);
+const defaults = readBotParams(bot("paper + shadow"));
+check("schema defaults backward-compatible (1h z-or-rsi)",
+  defaults.crypto_timeframe === "1h" && defaults.crypto_entry_mode === "z_or_rsi");
+const badEnum = validateParamValues("polycrypt9000",
+  { crypto_timeframe: "15m", crypto_entry_mode: "sometimes" }, values);
+check("enum values validated", !badEnum.ok && badEnum.errors.length === 2, badEnum.errors.join("; "));
+const goodEnum = validateParamValues("polycrypt9000",
+  { crypto_timeframe: "4h", crypto_entry_mode: "z_and_rsi" }, values);
+check("enum update validates", goodEnum.ok && goodEnum.merged.crypto_timeframe === "4h"
+  && goodEnum.merged.crypto_entry_mode === "z_and_rsi");
 const bad = validateParamValues("polycrypt9000",
   { kill_switch: true, mode: "connected", crypto_z_entry: -9 }, values);
 check("kill/mode keys rejected, range enforced", !bad.ok && bad.errors.length === 3, bad.errors.join("; "));
@@ -252,7 +311,7 @@ check("panel param update validates", good.ok && good.merged.crypto_max_hold_hou
     async cancelOrder() { return undefined; },
   };
   const liveBot = bot("connected");
-  liveBot.rules = { ...presetBot.rules };
+  liveBot.rules = { ...presetBot.rules, crypto_timeframe: "1h", crypto_entry_mode: "z_or_rsi" };
   liveBot.risk = { ...presetBot.risk };
   const events: { reason: string }[] = [];
   const statePath = join(mkdtempSync(join(tmpdir(), "coinbase-harness-")), "state.json");
@@ -274,6 +333,7 @@ check("panel param update validates", good.ok && good.merged.crypto_max_hold_hou
   check("runner: no sell of foreign balance", sells.length === 0);
   const state = JSON.parse(readFileSync(statePath, "utf8"));
   check("runner: pending coinbase entry tracked", state.pendingCrypto?.[0]?.venue === "coinbase" && state.pendingCrypto?.[0]?.usdAmount === 150);
+  check("runner: bar latch stamped", String(state.lastCryptoHour).startsWith("1h:"), String(state.lastCryptoHour));
 }
 
 console.log(`\ncoinbase-harness: ${passed} passed, ${failed} failed`);

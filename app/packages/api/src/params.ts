@@ -51,8 +51,8 @@ export interface BotParamsView {
 export interface ParamChange {
   key: string;
   label: string;
-  old: number | boolean;
-  new: number | boolean;
+  old: number | boolean | string;
+  new: number | boolean | string;
 }
 
 export interface BotParamsWriteResult extends BotParamsView {
@@ -78,7 +78,7 @@ export function readParamsFromDisk(
   };
 }
 
-function formatValue(value: number | boolean): string {
+function formatValue(value: number | boolean | string): string {
   return typeof value === "boolean" ? String(value) : String(value);
 }
 
@@ -90,7 +90,7 @@ function formatValue(value: number | boolean): string {
 function setParamLine(
   lines: string[],
   spec: BotParamSpec,
-  value: number | boolean,
+  value: number | boolean | string,
 ): string[] {
   const out = [...lines];
   const fmEnd = out.indexOf("---", 1);
@@ -124,7 +124,7 @@ function setParamLine(
     // Preserve trailing prose after the old value
     // (e.g. "95 (minimum purchase size per position)").
     const rest = m[2] ?? "";
-    const suffix = rest.replace(/^-?\d+(?:\.\d+)?|^true|^false/, "");
+    const suffix = rest.replace(/^-?\d+(?:\.\d+)?|^true|^false|^[a-z0-9_]+/, "");
     out[i] = `${m[1]}${formatValue(value)}${suffix}`;
     return out;
   }
