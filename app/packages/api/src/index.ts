@@ -6,6 +6,7 @@ import {
   fleetEventSchema,
   fleetModeSchema,
   getPaperKeys,
+  loadBotFile,
   loadBots,
   marketWeatherSchema,
   parseFleetMode,
@@ -19,6 +20,7 @@ import {
   type LiquidationFailure,
 } from "./control.js";
 import { ModeStore } from "./mode.js";
+import { ParamError, readParamsFromDisk, writeParamsToDisk } from "./params.js";
 import { WeatherStore } from "./weather.js";
 import { EventHistoryStore } from "./history.js";
 import { ScanService } from "./gamma.js";
@@ -461,6 +463,64 @@ async function main(): Promise<void> {
   app.get("/health", async () => ({ ok: true, mode: MODE }));
 
   app.get("/bots", async () => bots);
+
+  // Bot params (PM16 port of fleet v45): settings panel read/write
+  // surface. Shared schema is the only writable key set; kill
+  // switch, mode and Risk Gate are NOT reachable here.
+  app.get<{ Params: { codename: string } }>(
+    "/bots/:codename/params",
+    async (request, reply) => {
+      const found = readParamsFromDisk(botsDir, request.params.codename);
+      if (!found) {
+        return reply.code(404).send({ error: `unknown bot: ${request.params.codename}` });
+      }
+      const { sourcePath: _sourcePath, ...view } = found;
+      return view;
+    },
+  );
+
+  app.put<{ Params: { codename: string } }>(
+    "/bots/:codename/params",
+    async (request, reply) => {
+      const body = request.body as { values?: Record<string, unknown>; reset?: boolean } | null;
+      try {
+        const result = writeParamsToDisk(botsDir, request.params.codename, {
+          values: body?.values,
+          reset: body?.reset === true,
+        });
+        const idx = bots.findIndex((b) => b.codename === result.codename);
+        if (idx >= 0) bots[idx] = loadBotFile(result.sourcePath);
+        if (result.changes.length > 0) {
+          const stored = historyStore.append({
+            bot: result.codename,
+            type: "signal",
+            decision_id: `params-${Date.now()}`,
+            symbol: null, side: null, qty: null, price: null, pnl: null,
+            reason:
+              `PARAMS · ${result.name} settings updated: ` +
+              result.changes.map((c) => `${c.label} ${c.old} → ${c.new}`).join("; ") +
+              ` · applies on engine restart`,
+            ts: new Date().toISOString(),
+          });
+          if (stored !== null) broadcast(stored);
+        }
+        const { sourcePath: _sourcePath, ...view } = result;
+        return {
+          ok: true, ...view,
+          appliesOn: "engine restart",
+          restartNeeded: result.changes.length > 0,
+          note: result.changes.length > 0
+            ? `Settings saved for ${result.name}. The running engine loads bot configs at boot, so the new values apply after the next engine restart.`
+            : `No changes — ${result.name}'s settings already match.`,
+        };
+      } catch (err) {
+        if (err instanceof ParamError) {
+          return reply.code(err.status).send({ error: err.message });
+        }
+        throw err;
+      }
+    },
+  );
 
   // Paper-keys status (Phase 12, v21): PRESENCE ONLY. The shared
   // loader's status surface is the whole answer — per-provider loaded

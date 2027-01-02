@@ -15,6 +15,7 @@ import { SplitView, YourSelectionsTab } from "./SplitView.js";
 import { GateScreen } from "./GateScreen.js";
 import { BotAvatar } from "./avatars.js";
 import { BUILD_VERSION } from "./version.js";
+import { BotSettings } from "./BotSettings.js";
 import {
   computeStats,
   computeTotals,
@@ -290,6 +291,7 @@ function Dashboard() {
   // the user types RESET — a wipe gets a stronger gate than a
   // liquidate's single click.
   const [confirmReset, setConfirmReset] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [resetText, setResetText] = useState("");
 
   const effectsRef = useRef<EffectEvent[]>([]);
@@ -1067,6 +1069,13 @@ function Dashboard() {
             ⛔ Kill + liquidate all
           </button>
           <button
+            className="btn"
+            onClick={() => setSettingsOpen(true)}
+            disabled={bots.length === 0}
+          >
+            ⚙ Bot settings
+          </button>
+          <button
             className="btn reset-all"
             onClick={askResetAll}
             disabled={controlBusy || !control || !killArmed}
@@ -1092,6 +1101,14 @@ function Dashboard() {
           PM8: the landscape also gets the v24 weather (weatherRef so
           the dome renders breakout/downturn particles) and the
           weather chip, carried over from the fleet layout. */}
+      {settingsOpen && bots[0] && (
+        <BotSettings
+          bot={bots[0]}
+          apiBase={API_BASE}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
+
       <section className="split-wrap" aria-label="Market scans and Bot Trades">
         {bots.length === 0 ? (
           <div className="landscape-fallback">

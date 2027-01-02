@@ -17,6 +17,8 @@ import {
 import { checkAlpacaPaperConnection, createAlpacaClient } from "./alpaca.js";
 import { createControlClient, type ControlClient } from "./control.js";
 import { createKalshiClient } from "./kalshi.js";
+import { coinbaseKeysConfigured, createCoinbaseClient } from "./coinbase.js";
+import { resolveCoinbaseLive } from "./venue.js";
 import { createModeSupervisor, resolveBootMode } from "./mode.js";
 import { createControlRouter, startPaperTrader } from "./paper.js";
 import { startPolyCryptTrader } from "./polycrypt.js";
@@ -212,18 +214,46 @@ async function main(): Promise<void> {
   }
 
   if (mode === "connected") {
-    // GUARDRAIL: live trading is NOT implemented in this build. Connected
-    // mode exists as config shape only — it runs the paper connection
-    // check and the harmless test emitter, and can never place or
-    // simulate a live order.
-    console.log(
-      "[engine] MODE=connected — live trading not enabled in this build; " +
-        "running in paper-check behavior only",
-    );
+    // PM16: the one live path on this branch is PolyCrypt9000's
+    // crypto sleeve on Coinbase, behind every gate layer (CONNECTED
+    // ceiling, her own mode connected, COINBASE_LIVE_ENABLED=true,
+    // trade-only keys). Anything else keeps the guardrail behavior:
+    // paper connection check + test emitter, no live orders.
     await checkAlpacaPaperConnection();
-    // Weather still reads the paper feed (display only, no orders).
     startWeather(createAlpacaClient());
-    startTestEmitter(active);
+    const polycryptLive = active.find((b) => b.codename === POLYCRYPT_CODENAME);
+    let liveStarted = false;
+    if (polycryptLive) {
+      const gate = resolveCoinbaseLive(polycryptLive, mode, process.env, coinbaseKeysConfigured());
+      const coinbase = gate.ok ? createCoinbaseClient() : null;
+      if (gate.ok && coinbase) {
+        const router = createControlRouter(control);
+        startPolyCryptTrader(
+          polycryptLive,
+          { alpaca: createAlpacaClient(), kalshi: createKalshiClient(), coinbase },
+          postEvent,
+          router.forBots([POLYCRYPT_CODENAME]),
+        );
+        liveStarted = true;
+        console.log(
+          `[engine] ⚠ ${polycryptLive.name} crypto sleeve is LIVE on Coinbase (CONNECTED) — Snapback-style hourly mean reversion`,
+        );
+      } else {
+        void postEvent({
+          bot: polycryptLive.name, type: "signal", decision_id: null,
+          symbol: null, side: null, qty: null, price: null, pnl: null,
+          reason: `CONNECTED · NO TRADE — ${gate.reason ?? "Coinbase live gate did not pass."}`,
+          ts: new Date().toISOString(),
+        });
+      }
+    }
+    if (!liveStarted) {
+      console.log(
+        "[engine] MODE=connected — Coinbase live gate not passed; " +
+          "running in paper-check behavior only",
+      );
+      startTestEmitter(active);
+    }
     return;
   }
 
@@ -310,7 +340,7 @@ async function main(): Promise<void> {
       // surfaces inside her runner as sleeve-level NO-TRADE records.
       startPolyCryptTrader(
         polycrypt,
-        { alpaca: alpacaClient, kalshi: kalshiClient },
+        { alpaca: alpacaClient, kalshi: kalshiClient, coinbase: null },
         postEvent,
         router.forBots([POLYCRYPT_CODENAME]),
       );
